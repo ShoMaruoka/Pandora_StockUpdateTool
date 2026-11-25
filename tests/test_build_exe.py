@@ -28,5 +28,35 @@ class BuildExeTest(unittest.TestCase):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
 
+class TargetsTest(unittest.TestCase):
+    def test_default_is_nightly_amazon(self) -> None:
+        command = build_exe.pyinstaller_command(build_exe.DEFAULT)
+        self.assertEqual(build_exe.DEFAULT, "nightly_amazon")
+        self.assertEqual(command[command.index("--name") + 1], "nightly_amazon")
+        self.assertTrue(command[-1].endswith("nightly_amazon.py"))
+        for module in build_exe.HIDDEN:
+            self.assertIn(module, command)
+
+    def test_ship_confirm_exe(self) -> None:
+        command = build_exe.pyinstaller_command("amazon_ship_confirm")
+        self.assertEqual(command[command.index("--name") + 1], "amazon_ship_confirm")
+        self.assertTrue(command[-1].endswith("amazon_ship_confirm.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        # 関数の中で読み込むモジュール
+        for module in ("engine", "ship_source", "ship_notify", "notify_chatwork", "wholesale_stock", "amazon_orders", "pyodbc"):
+            self.assertIn(module, hidden)
+
+    def test_ship_modules_can_be_imported(self) -> None:
+        import importlib.util
+
+        sys.path.insert(0, str(ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FIX）"))
+        for name in build_exe.TARGETS["amazon_ship_confirm"]["hidden"]:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
+    def test_unknown_name_is_refused(self) -> None:
+        self.assertEqual(build_exe.main(["unknown_tool"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

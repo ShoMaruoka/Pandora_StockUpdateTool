@@ -1,4 +1,7 @@
-"""夜間ジョブを1つの exe（dist/nightly_amazon.exe）にする。開発 PC で実行する。
+"""ジョブを1つの exe にする。開発 PC で実行する。
+
+    py -3 tools/build_exe.py                        dist/nightly_amazon.exe（夜間在庫更新）
+    py -3 tools/build_exe.py amazon_ship_confirm    dist/amazon_ship_confirm.exe（Amazon 出荷通知）
 
 ビルドの前にテストを流し、失敗したら exe は作らない。
 """
@@ -11,7 +14,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE_DIR = ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FIX）"
-NAME = "nightly_amazon"
 # 関数の中で読み込むモジュール。exe に確実に入れる。
 HIDDEN = (
     "amazon_listings",
@@ -25,19 +27,29 @@ HIDDEN = (
     "pyodbc",
     "jpholiday",
 )
+# Amazon 出荷通知で、関数の中で読み込むモジュール。
+SHIP_HIDDEN = (
+    "amazon_listings",
+    "amazon_orders",
+    "engine",
+    "notify_chatwork",
+    "ship_notify",
+    "ship_rules",
+    "ship_sent",
+    "ship_source",
+    "wholesale_stock",
+    "pyodbc",
+)
+TARGETS = {
+    "nightly_amazon": {"script": "nightly_amazon.py", "hidden": HIDDEN},
+    "amazon_ship_confirm": {"script": "amazon_ship_confirm.py", "hidden": SHIP_HIDDEN},
+}
+DEFAULT = "nightly_amazon"
 REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")
 
 
-def main() -> int:
-    missing = [name for name in REQUIRED if importlib.util.find_spec(name) is None]
-    if missing:
-        print("足りないパッケージ: " + ", ".join(missing))
-        print("py -3 -m pip install pyinstaller openpyxl pyodbc jpholiday")
-        return 1
-    tests = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT)
-    if tests.returncode != 0:
-        print("テストが失敗したため、exe は作りません。")
-        return 1
+def pyinstaller_command(name: str) -> list[str]:
+    target = TARGETS[name]
     command = [
         sys.executable,
         "-m",
@@ -47,7 +59,7 @@ def main() -> int:
         "--onefile",
         "--console",
         "--name",
-        NAME,
+        name,
         "--paths",
         str(ROOT / "tools"),
         "--paths",
@@ -59,14 +71,33 @@ def main() -> int:
         "--specpath",
         str(ROOT / "build"),
     ]
-    for module in HIDDEN:
+    for module in target["hidden"]:
         command += ["--hidden-import", module]
-    command.append(str(ROOT / "tools" / "nightly_amazon.py"))
+    command.append(str(ROOT / "tools" / target["script"]))
+    return command
+
+
+def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    name = args[0] if args else DEFAULT
+    if name not in TARGETS:
+        print(f"作れる exe: {', '.join(TARGETS)}")
+        return 1
+    missing = [package for package in REQUIRED if importlib.util.find_spec(package) is None]
+    if missing:
+        print("足りないパッケージ: " + ", ".join(missing))
+        print("py -3 -m pip install pyinstaller openpyxl pyodbc jpholiday")
+        return 1
+    tests = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT)
+    if tests.returncode != 0:
+        print("テストが失敗したため、exe は作りません。")
+        return 1
+    command = pyinstaller_command(name)
     built = subprocess.run(command, cwd=ROOT)
     if built.returncode != 0:
         print("exe の作成に失敗しました。")
         return 1
-    print(f"作成しました: {ROOT / 'dist' / (NAME + '.exe')}")
+    print(f"作成しました: {ROOT / 'dist' / (name + '.exe')}")
     return 0
 
 
