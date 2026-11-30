@@ -13,6 +13,9 @@ from secrets_dir import config_path
 
 STORE_PATH = config_path("logiless_oauth.json")
 PAGE_LIMIT = 100
+# ロジレスはアクセストークンもリフレッシュトークンも30日で切れる。
+# 401 を待つとリフレッシュトークンも切れているので、残りがこの秒数以下なら先に更新する。
+REFRESH_BEFORE_SECONDS = 7 * 24 * 60 * 60
 
 
 def items_to_stock(items: list[dict], total_count: int) -> dict[str, int]:
@@ -44,7 +47,15 @@ def page_path(page: int) -> str:
     return "/logical_inventory_summaries?" + query
 
 
-def fetch_free_stock(store: dict, api_get, refresh) -> dict[str, int]:
+def needs_refresh(store: dict, now: float) -> bool:
+    """期限が近い、切れている、または不明なら True。"""
+    expires_at = int(store.get("expires_at") or 0)
+    return expires_at - now <= REFRESH_BEFORE_SECONDS
+
+
+def fetch_free_stock(store: dict, api_get, refresh, now: float | None = None) -> dict[str, int]:
+    if needs_refresh(store, time.time() if now is None else now):
+        refresh(store)
     page = 1
     items: list[dict] = []
     total = 0

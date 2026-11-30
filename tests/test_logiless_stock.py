@@ -10,7 +10,16 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from logiless_stock import fetch_free_stock, items_to_stock, redact  # noqa: E402
+from logiless_stock import (  # noqa: E402
+    REFRESH_BEFORE_SECONDS,
+    fetch_free_stock,
+    items_to_stock,
+    needs_refresh,
+    redact,
+)
+
+NOW = 1_800_000_000
+DAY = 24 * 60 * 60
 
 
 def article(code: str, free: int) -> dict:
@@ -51,9 +60,47 @@ class LogilessStockTest(unittest.TestCase):
         def refresh(store: dict) -> None:
             store["access_token"] = "new-access"
 
-        stock = fetch_free_stock({"access_token": "old-access"}, api_get, refresh)
+        store = {"access_token": "old-access", "expires_at": NOW + 20 * DAY}
+        stock = fetch_free_stock(store, api_get, refresh, now=NOW)
         self.assertEqual(stock, {"307679": 0})
         self.assertEqual(calls["count"], 2)
+
+    def run_with_expiry(self, store: dict) -> list[str]:
+        """期限を変えて1ページ取り、refresh と api_get の呼ばれた順を返す。"""
+        events: list[str] = []
+
+        def api_get(store: dict, path: str) -> dict:
+            events.append("get:" + store["access_token"])
+            return {"total_count": 1, "data": [article("307679", 3)]}
+
+        def refresh(store: dict) -> None:
+            events.append("refresh")
+            store["access_token"] = "new-access"
+
+        fetch_free_stock(store, api_get, refresh, now=NOW)
+        return events
+
+    def test_refreshes_before_request_when_expiry_is_near(self) -> None:
+        # ロジレスはアクセストークンもリフレッシュトークンも30日で切れる。
+        # 401 を待つとリフレッシュトークンも切れているので、期限前に更新する。
+        events = self.run_with_expiry({"access_token": "old-access", "expires_at": NOW + 6 * DAY})
+        self.assertEqual(events, ["refresh", "get:new-access"])
+
+    def test_refreshes_when_already_expired(self) -> None:
+        events = self.run_with_expiry({"access_token": "old-access", "expires_at": NOW - DAY})
+        self.assertEqual(events, ["refresh", "get:new-access"])
+
+    def test_refreshes_when_expiry_is_unknown(self) -> None:
+        events = self.run_with_expiry({"access_token": "old-access"})
+        self.assertEqual(events, ["refresh", "get:new-access"])
+
+    def test_does_not_refresh_when_expiry_is_far(self) -> None:
+        events = self.run_with_expiry({"access_token": "old-access", "expires_at": NOW + 8 * DAY})
+        self.assertEqual(events, ["get:old-access"])
+
+    def test_needs_refresh_boundary(self) -> None:
+        self.assertTrue(needs_refresh({"expires_at": NOW + REFRESH_BEFORE_SECONDS}, NOW))
+        self.assertFalse(needs_refresh({"expires_at": NOW + REFRESH_BEFORE_SECONDS + 1}, NOW))
 
     def test_existing_export_still_uses_min_free_one(self) -> None:
         source = (ROOT / "testtools" / "logiless_export_stock.py").read_text(encoding="utf-8")
