@@ -84,6 +84,17 @@ class AmazonListingsTest(unittest.TestCase):
         self.assertTrue(result["capped"])
         self.assertEqual(len(result["listings"]), 1000)
 
+    def test_cap_that_ends_just_below_a_thousand_is_still_capped(self) -> None:
+        items = [item(f"{i:06d}", 1) for i in range(999)]
+        result = listings_from_pages([{"numberOfResults": 2021, "items": items}])
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["capped"])
+
+    def test_small_short_list_is_not_capped(self) -> None:
+        result = listings_from_pages([{"numberOfResults": 3, "items": [item("307679", 1)]}])
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["capped"])
+
     def test_catalog_continues_after_thousand_cap(self) -> None:
         calls = []
 

@@ -43,7 +43,9 @@ def listings_from_pages(pages: list[dict]) -> dict:
             continue
         break
     unfinished = bool(pages) and bool((pages[-1].get("pagination") or {}).get("nextToken"))
-    capped = not unfinished and len(listings) == PAGE_CAP and declared > PAGE_CAP
+    # 打ち切りはちょうど 1000 件とは限らない（2026-10-29 2回目の検索が 999 件で終わった）。
+    # 続きが無いのに宣言件数より少なければ、作成日で区切って読み直す。
+    capped = not unfinished and bool(listings) and declared > PAGE_CAP and len(listings) < declared
     complete = not unfinished and len(listings) == declared
     return {"complete": complete, "capped": capped, "declared": declared, "listings": listings}
 
