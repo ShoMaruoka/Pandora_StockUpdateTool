@@ -156,6 +156,7 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
             print(f"note {exc}")
         except (Exception, SystemExit) as exc:
             send_error = exc
+            print(f"error {target['sku']} {_public_reason(exc)}")
     elif not dry_run and not sku and decision.action == "sent":
         # 全件更新。1件ずつ送り、送れた SKU を追記する。
         # Amazon が SKU 単位で拒否したら飛ばして続ける。通信や認証の失敗、拒否の多すぎは残りを送らない。
@@ -180,6 +181,7 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
                 continue
             except (Exception, SystemExit) as exc:
                 send_error = exc
+                print(f"error {item['sku']} {_public_reason(exc)}")
                 break
             posted += 1
             _append_csv(sent_path, UPDATED_COLUMNS, audit_by_sku[item["sku"]])

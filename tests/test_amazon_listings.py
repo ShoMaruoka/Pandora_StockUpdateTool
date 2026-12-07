@@ -328,8 +328,10 @@ class AmazonListingsTest(unittest.TestCase):
     def test_http_errors_are_not_sku_level_rejections(self) -> None:
         from amazon_patch import PatchRejected
 
-        opener = mock.Mock(side_effect=[self.http_error(500)])
-        with mock.patch.object(amazon_listings, "urlopen", opener), mock.patch.object(amazon_listings.time, "sleep"):
+        opener = mock.Mock(side_effect=[self.http_error(500)] * 4)
+        with mock.patch.object(amazon_listings, "urlopen", opener), mock.patch.object(amazon_listings.time, "sleep"), mock.patch(
+            "builtins.print"
+        ):
             with self.assertRaises(SystemExit) as caught:
                 amazon_listings._read_json({}, Request("https://example"))
         self.assertNotIsInstance(caught.exception, PatchRejected)
@@ -372,6 +374,41 @@ class AmazonListingsTest(unittest.TestCase):
                 amazon_listings._read_json({}, Request("https://example"))
         self.assertEqual(opener.call_count, 4)
         self.assertIn("429", str(caught.exception.code))
+
+    def test_amazon_server_errors_are_retried(self) -> None:
+        # 2026-12-07 本番: Amazon の一時的な 500 で、全件更新が 2 件目で止まった。
+        for code in (500, 502, 503, 504):
+            with self.subTest(code=code):
+                ok = mock.MagicMock()
+                ok.__enter__.return_value.read.return_value = b'{"ok": 1}'
+                opener = mock.Mock(side_effect=[self.http_error(code), ok])
+                with mock.patch.object(amazon_listings, "urlopen", opener), mock.patch.object(
+                    amazon_listings.time, "sleep"
+                ) as sleep, mock.patch("builtins.print"):
+                    result = amazon_listings._read_json({}, Request("https://example"))
+                self.assertEqual(result, {"ok": 1})
+                self.assertEqual(opener.call_count, 2)
+                self.assertEqual(sleep.call_count, 1)
+
+    def test_server_errors_give_up_after_three_retries(self) -> None:
+        opener = mock.Mock(side_effect=[self.http_error(500)] * 4)
+        with mock.patch.object(amazon_listings, "urlopen", opener), mock.patch.object(amazon_listings.time, "sleep"), mock.patch(
+            "builtins.print"
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                amazon_listings._read_json({}, Request("https://example"))
+        self.assertEqual(opener.call_count, 4)
+        self.assertIn("(500)", str(caught.exception.code))
+
+    def test_retry_is_written_to_the_log(self) -> None:
+        ok = mock.MagicMock()
+        ok.__enter__.return_value.read.return_value = b"{}"
+        opener = mock.Mock(side_effect=[self.http_error(503), ok])
+        with mock.patch.object(amazon_listings, "urlopen", opener), mock.patch.object(amazon_listings.time, "sleep"), mock.patch(
+            "builtins.print"
+        ) as printed:
+            amazon_listings._read_json({}, Request("https://example"))
+        self.assertIn("retry 503", " ".join(str(call.args[0]) for call in printed.call_args_list))
 
     def test_other_errors_are_not_retried(self) -> None:
         opener = mock.Mock(side_effect=[self.http_error(400)])

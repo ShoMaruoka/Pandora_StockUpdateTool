@@ -353,16 +353,21 @@ def _sp_get(store: dict, path: str) -> dict:
 
 
 RETRY_WAITS = (2, 5, 10)
+# 呼び出し回数の制限（429）と、Amazon 側の一時的な障害（5xx）。
+# 2026-12-07 本番で、全件更新が Amazon の 500 で 2 件目に止まった。
+# GET は読むだけ、PATCH は数量を絶対値で送るので、やり直しても二重には反映されない。
+RETRY_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 def _read_json(store: dict, request: Request) -> dict:
-    """呼び出し回数の制限（429）のときだけ、待ってやり直す。"""
+    """429 と 5xx のときは、待ってやり直す。それ以外のエラーはすぐ止める。"""
     for attempt in range(len(RETRY_WAITS) + 1):
         try:
             with urlopen(request, timeout=60) as response:
                 return json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
-            if exc.code == 429 and attempt < len(RETRY_WAITS):
+            if exc.code in RETRY_CODES and attempt < len(RETRY_WAITS):
+                print(f"retry {exc.code} wait {RETRY_WAITS[attempt]}s {request.get_method()} {_redact(_path_only(request), store)}")
                 time.sleep(RETRY_WAITS[attempt])
                 continue
             detail = _redact(exc.read().decode("utf-8", errors="replace"), store)
@@ -370,3 +375,10 @@ def _read_json(store: dict, request: Request) -> dict:
         except URLError as exc:
             raise SystemExit("Amazon へ接続できません: " + _redact(str(exc.reason), store)) from exc
     raise SystemExit("Amazon の呼び出し回数の制限が続いています。")
+
+
+def _path_only(request: Request) -> str:
+    """ログ用。クエリを外したパスだけを返す。"""
+    from urllib.parse import urlsplit
+
+    return urlsplit(request.full_url).path

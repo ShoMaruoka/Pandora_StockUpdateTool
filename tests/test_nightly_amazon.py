@@ -567,6 +567,11 @@ class NightlyAmazonTest(unittest.TestCase):
         self.assertIn("送った件数 1", notices[0]["message"])
         self.assertIn("未送信 2 件", notices[0]["message"])
 
+    def test_full_update_failure_reason_is_written_to_the_log(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as stdout:
+            self.all_run(folder, fail_on=2)
+        self.assertIn("error 263860 Amazon がエラーを返しました (500): x", stdout.getvalue())
+
     def test_rejected_sku_is_skipped_and_the_rest_are_sent(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             code, attempts, notices = self.all_run(folder, reject_on=(2,))
