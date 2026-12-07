@@ -52,6 +52,8 @@ MALL_HIDDEN = (
     "ship_rules",
     "ship_source",
     "wholesale_stock",
+    "business_day",  # 休業日の取込結果をためる判定
+    "jpholiday",
     "pyodbc",
 )
 TARGETS = {

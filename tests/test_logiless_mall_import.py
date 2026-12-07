@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,12 +25,14 @@ from logiless_mall_import import (  # noqa: E402
     console_importer,
     console_workdir,
     fetch_range,
+    holding_reports,
     load_settings,
     mask_secrets,
     parse_since,
     parse_sp_results,
     prune_archive,
     resolve_import,
+    route_report,
     run,
     waiting_files,
 )
@@ -391,6 +393,77 @@ CONSOLE_SAMPLE = """info: CsvBatchProcessor.Core.Services.StoredProcedureService
       成功 | 200885820 | 210619-20261204-0514723977 | 1
       引当 | 200885850 | 210619-20261204-0555623950 | 1 | 268947 | 引当が出来ませんでした。
 """
+
+
+
+def weekend(day: date) -> bool:
+    return day.weekday() >= 5
+
+
+def imported(name: str, successes: int, warnings: int = 0) -> RunResult:
+    lines = [f"成功,2008{i:05d},{name}-o{i},1" for i in range(successes)]
+    lines += [f"引当,2009{i:05d},{name}-w{i},1,268947,引当が出来ませんでした。" for i in range(warnings)]
+    return RunResult(csv_path=Path(f"SalesOrderLine-{name}.csv"), sp_report=parse_sp_results("\n".join(lines)))
+
+
+class HoldReportTest(unittest.TestCase):
+    """休業日の取込結果はためて、休業明けの営業日の 8:00 以降の最初の回でまとめて 1 通にする（2026-12-07 決定）。"""
+
+    def test_holding_on_closed_days_and_before_eight_after_them(self) -> None:
+        self.assertTrue(holding_reports(datetime(2026, 12, 5, 10, 2), weekend))  # 土曜
+        self.assertTrue(holding_reports(datetime(2026, 12, 6, 23, 47), weekend))  # 日曜
+        self.assertTrue(holding_reports(datetime(2026, 12, 7, 7, 47), weekend))  # 月曜の 8:00 前
+        self.assertFalse(holding_reports(datetime(2026, 12, 7, 8, 2), weekend))  # 月曜の 8:00 以降
+        self.assertFalse(holding_reports(datetime(2026, 12, 8, 0, 2), weekend))  # 火曜の夜中は今までどおり
+
+    def test_closed_day_report_is_kept_not_sent(self) -> None:
+        state: dict = {}
+        notice, released = route_report(state, imported("a", 2, 1), datetime(2026, 12, 5, 10, 2), holding=True)
+        self.assertIsNone(notice)
+        self.assertFalse(released)
+        held = state["held_reports"]
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["at"], "2026-12-05 10:02:00")
+        self.assertEqual(held[0]["csv"], "SalesOrderLine-a.csv")
+        self.assertEqual((len(held[0]["successes"]), len(held[0]["warnings"])), (2, 1))
+        json.dumps(state, ensure_ascii=False)  # state.json に書ける
+
+    def test_run_without_import_keeps_nothing(self) -> None:
+        state: dict = {}
+        self.assertEqual(route_report(state, RunResult(), datetime(2026, 12, 5, 10, 2), holding=True), (None, False))
+        self.assertNotIn("held_reports", state)
+
+    def test_first_business_run_sends_one_summary_with_its_own_result(self) -> None:
+        state: dict = {}
+        route_report(state, imported("a", 2, 1), datetime(2026, 12, 5, 10, 2), holding=True)
+        route_report(state, imported("b", 1), datetime(2026, 12, 6, 21, 17), holding=True)
+        notice, released = route_report(state, imported("c", 1, 1), datetime(2026, 12, 7, 8, 2), holding=False)
+        self.assertTrue(released)
+        message = notice["message"]
+        self.assertIn("休業日の分のまとめ", message)
+        self.assertIn("2026-12-05 10:02 〜 2026-12-07 08:02 の 3 回", message)
+        self.assertIn("成功 4 件／警告・エラー 2 件", message)
+        self.assertIn("引当 / 200900000 / a-w0 / 1 / 268947 / 引当が出来ませんでした。", message)
+        lines = notice["csv"].decode("utf-8-sig").splitlines()
+        self.assertEqual(lines[0], "区分,受注番号,注文番号,明細番号,WebCD,内容")
+        self.assertEqual(len(lines), 1 + 6)
+        self.assertEqual(notice["filename"], "so9610_result_held_20261205_1002-20261207_0802.csv")
+        self.assertEqual(len(state["held_reports"]), 2)  # 消すのは送れてから
+
+    def test_summary_is_sent_even_without_new_orders(self) -> None:
+        state: dict = {}
+        route_report(state, imported("a", 1), datetime(2026, 12, 6, 9, 2), holding=True)
+        notice, released = route_report(state, RunResult(), datetime(2026, 12, 7, 8, 2), holding=False)
+        self.assertTrue(released)
+        self.assertIn("2026-12-06 09:02 〜 2026-12-06 09:02 の 1 回", notice["message"])
+        self.assertIn("成功 1 件／警告・エラー 0 件", notice["message"])
+
+    def test_business_day_without_held_is_unchanged(self) -> None:
+        state: dict = {}
+        result = imported("c", 1)
+        notice, released = route_report(state, result, datetime(2026, 12, 8, 10, 2), holding=False)
+        self.assertFalse(released)
+        self.assertEqual(notice, build_import_report(result))
 
 
 class SpReportTest(unittest.TestCase):

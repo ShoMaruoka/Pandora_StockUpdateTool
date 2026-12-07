@@ -27,8 +27,11 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
 
 通知: 認証フォルダの chatwork_logiless_mall.json（api_token と room_id）の部屋に送る。在庫更新とは別の部屋。
 --dry-run 以外では、このファイルが無ければ取り込まずに止まる。
+取込結果（SO9610 の成功・警告・エラー）は、休業日（土日・祝日・T007CM休業日）と休業明けの営業日の 8:00 より前は
+送らずに state.json にためておき、8:00 以降の最初の回で 1 通にまとめて送る（2026-12-07 決定。未読がたまらないように）。
+失敗・CSV にできない受注などの知らせは、休業日でもその場で送る。
 
-検討と決定事項: docs/注残取込自動化_検討.md の 0-1 章
+サーバーへの置き方と運用: docs/注残取込_サーバー導入手順.md
 """
 from __future__ import annotations
 
@@ -39,7 +42,7 @@ import subprocess
 import sys
 import traceback
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -61,6 +64,7 @@ FILE_PATTERN = "SalesOrderLine*.csv"
 EXCLUDE_PREFIXES = ("temp_", "backup_")
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 EXIT = {"ok": 0, "failed": 1}
+HOLD_UNTIL = time(8, 0)  # 休業明けの営業日は、この時刻より後の最初の回で、ためた取込結果をまとめて送る
 
 
 @dataclass
@@ -252,6 +256,13 @@ def build_import_report(result: RunResult) -> dict | None:
         return None
     name = result.csv_path.name if result.csv_path else ""
     title = f"注残取込（ロジレス_mall）の取込結果: 成功 {len(report.successes)} 件／警告・エラー {len(report.warnings)} 件（{name}）"
+    message = _report_message(title, report)
+    if not report.successes and not report.warnings:
+        message += "\nSO9610 の結果行が出力にありませんでした。ログの console の行を確認してください。"
+    return {"message": message, "csv": report_csv(report), "filename": f"so9610_result_{Path(name).stem or 'run'}.csv"}
+
+
+def _report_message(title: str, report: SpReport) -> str:
     lines = [title]
     if report.warnings:
         lines.append("")
@@ -267,9 +278,75 @@ def build_import_report(result: RunResult) -> dict | None:
             lines.append(f"{row['受注番号']} / {row['注文番号']} / {row['明細数']}")
         if len(report.successes) > REPORT_LIST_LIMIT:
             lines.append(f"ほか {len(report.successes) - REPORT_LIST_LIMIT} 件は添付の CSV")
-    if not report.successes and not report.warnings:
-        lines.append("SO9610 の結果行が出力にありませんでした。ログの console の行を確認してください。")
-    return {"message": "\n".join(lines), "csv": report_csv(report), "filename": f"so9610_result_{Path(name).stem or 'run'}.csv"}
+    return "\n".join(lines)
+
+
+def holding_reports(now: datetime, closed) -> bool:
+    """取込結果をためておく時間か。休業日と、休業明けの営業日の HOLD_UNTIL より前。closed(day) は休業日なら True。"""
+    if closed(now.date()):
+        return True
+    return now.time() < HOLD_UNTIL and closed(now.date() - timedelta(days=1))
+
+
+def route_report(state: dict, result: RunResult, now: datetime, *, holding: bool) -> tuple[dict | None, bool]:
+    """今回の取込結果を、送る（通知を返す）か、ためる（state に足す）か決める。
+    ためた分があって、ためる時間が終わっていれば、今回の分も足して 1 通にまとめる（2 つ目が True）。
+    ためた分は、送れてから forget_held で消す。"""
+    held = state.get("held_reports") or []
+    entry = None
+    if result.sp_report is not None:
+        entry = {
+            "at": now.strftime(TIME_FORMAT),
+            "csv": result.csv_path.name if result.csv_path else "",
+            "successes": result.sp_report.successes,
+            "warnings": result.sp_report.warnings,
+        }
+    if holding:
+        if entry is not None:
+            state["held_reports"] = [*held, entry]
+        return None, False
+    if not held:
+        return build_import_report(result), False
+    return build_held_report([*held, *([entry] if entry else [])]), True
+
+
+def forget_held(state: dict) -> None:
+    state.pop("held_reports", None)
+
+
+def build_held_report(entries: list[dict]) -> dict:
+    """ためた回の取込結果を 1 通にする。CSV は 1 回分の取込結果と同じ 6 列。"""
+    report = SpReport(
+        successes=[row for entry in entries for row in entry["successes"]],
+        warnings=[row for entry in entries for row in entry["warnings"]],
+    )
+    first, last = (datetime.strptime(entries[i]["at"], TIME_FORMAT) for i in (0, -1))
+    title = (
+        f"注残取込（ロジレス_mall）の取込結果（休業日の分のまとめ）: {first:%Y-%m-%d %H:%M} 〜 {last:%Y-%m-%d %H:%M} の {len(entries)} 回 / "
+        f"成功 {len(report.successes)} 件／警告・エラー {len(report.warnings)} 件"
+    )
+    message = _report_message(title, report)
+    empty = sum(1 for entry in entries if not entry["successes"] and not entry["warnings"])
+    if empty:
+        message += f"\nSO9610 の結果行が出力に無かった回が {empty} 回あります。ログの console の行を確認してください。"
+    return {"message": message, "csv": report_csv(report), "filename": f"so9610_result_held_{first:%Y%m%d_%H%M}-{last:%Y%m%d_%H%M}.csv"}
+
+
+def report_closed_checker(cursor, log):
+    """休業日かどうか。土日・祝日は日付だけで決め、会社休業日は基幹の T007CM休業日 を読む。
+    読めなければ営業日として扱う（通知が遅れるより、ためずに送るほうがよい）。"""
+    from business_day import closed_reason, read_closed
+
+    def company_closed(day: date) -> bool:
+        if cursor is None:
+            return False
+        try:
+            return read_closed(cursor, day)
+        except Exception as exc:
+            log.write(f"休業日（T007CM休業日）を読めなかったので、営業日として扱います: {type(exc).__name__}")
+            return False
+
+    return lambda day: closed_reason(day, company_closed) is not None
 
 
 def report_csv(report: SpReport) -> bytes:
@@ -462,6 +539,8 @@ def _main(args: list[str], log) -> int:
     now = datetime.now().replace(microsecond=0)
     state_path = OUTPUT_DIR / "state.json"
     connection = None
+    cursor = None
+    holding = False
     state: dict = {}
     loaded = False  # 状態ファイルを読めなかったときは書き戻さない（前回の続きの位置を消さない）
     try:
@@ -509,18 +588,27 @@ def _main(args: list[str], log) -> int:
         if not isinstance(exc, SystemExit):
             log.write(traceback.format_exc())
     finally:
+        if not dry_run:
+            holding = holding_reports(now, report_closed_checker(cursor, log))
         if connection is not None:
             connection.close()
 
     log.write(_summary(result))
     notices = [{"message": text, "csv": None, "filename": None} for text in build_notices(result, state, now)]
-    report = build_import_report(result)
+    report, released = route_report(state, result, now, holding=holding)
+    if holding and result.sp_report is not None:
+        log.write(
+            f"取込結果は休業日の分としてためました（{len(state.get('held_reports') or [])} 回分）。"
+            f"休業明けの営業日の {HOLD_UNTIL:%H:%M} 以降にまとめて送ります。"
+        )
     if report is not None:
         notices.insert(0, report)
     for notice in notices:
         log.write("notice " + notice["message"])
     if not dry_run:
-        _deliver(notices, log)
+        delivered = _deliver(notices, log)
+        if released and delivered:
+            forget_held(state)
         if loaded:
             save_state(state_path, state)
     return EXIT["failed"] if result.status == "failed" else EXIT["ok"]
@@ -551,17 +639,20 @@ def chatwork_config(path: Path | None = None) -> dict:
     return load_config(chatwork_path() if path is None else path)
 
 
-def _deliver(notices: list[dict], log) -> None:
+def _deliver(notices: list[dict], log) -> bool:
+    """全部送れたら True。送れなかったときは、ためた取込結果を消さずに次の回で送り直す。"""
     if not notices:
-        return
+        return True
     try:
         from notify_chatwork import post_chatwork
 
         config = chatwork_config()
         for notice in notices:
             post_chatwork(config, notice)
+        return True
     except (Exception, SystemExit) as exc:  # 通知の失敗で、取込の結果は変えない
         log.write(f"通知に失敗しました: {_public_reason(exc)}")
+        return False
 
 
 def _public_reason(exc: BaseException) -> str:
