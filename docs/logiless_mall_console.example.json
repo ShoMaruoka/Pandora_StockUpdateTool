@@ -1,0 +1,135 @@
+{
+  "batchId": "logiless_mall_auto",
+  "name": "logiless_mall_auto",
+  "description": "注残取込の自動実行（Pandora_StockUpdateTool の logiless_mall_import.py から 15 分ごとに起動）。入力元は ロジレス_mall だけ",
+  "processMode": "MultiProfile",
+  "inputFolders": [],
+  "outputFolder": "<Console の出力フォルダ>",
+  "outputMode": "Merge",
+  "outputFileName": "merge_logiless_mall_auto.csv",
+  "recursive": false,
+  "inputEncoding": "Sjis",
+  "outputEncoding": "Utf8",
+  "filePattern": "SalesOrderLine*.csv",
+  "excludePattern": "backup_*,temp_*",
+  "inputSources": [
+    {
+      "profileName": "ロジレス_mall",
+      "inputPath": "<LOGILESS_MALL_INPUT_DIR と同じフォルダ>",
+      "filePattern": "SalesOrderLine*.csv",
+      "recursive": false,
+      "encoding": "Sjis",
+      "fileValidation": {
+        "enabled": true,
+        "allowedFilePatterns": [
+          "SalesOrderLine*.csv"
+        ],
+        "validationMode": "strict"
+      },
+      "sourcePreProcessConfig": {
+        "enabled": true,
+        "rowFilters": [
+          {
+            "column": "子明細",
+            "operator": "notEquals",
+            "value": "1"
+          }
+        ]
+      }
+    }
+  ],
+  "mergeSettings": {
+    "includeSourceInfo": true,
+    "sourceColumnName": "処理元",
+    "preserveHeaders": false,
+    "sortBySource": true,
+    "quoteAllFields": true
+  },
+  "tw230Config": {
+    "enabled": true,
+    "connectionString": "Server=<基幹DBサーバー>;Database=Medical;User Id=<ユーザー>;Password=<パスワード>;TrustServerCertificate=True;",
+    "tableName": "TW230パンドラ連携",
+    "mappingFile": "config/tw230_mapping.json",
+    "insertMode": "Insert",
+    "batchSize": 1000,
+    "transactionMode": "Batch",
+    "duplicateHandling": "Skip",
+    "validateBeforeInsert": true,
+    "createTableIfNotExists": false,
+    "truncateBeforeInsert": false,
+    "storedProcedureConfig": {
+      "enabled": true,
+      "procedureName": "SO9610受注作成Forパンドラ",
+      "executeAfterInsert": true,
+      "executeAsStandalone": false,
+      "parameters": {},
+      "timeout": 300,
+      "retryCount": 1,
+      "retryInterval": 10,
+      "continueOnError": false,
+      "captureInfoMessages": true,
+      "captureOutputParameters": true,
+      "captureReturnValue": true
+    },
+    "cleanupConfig": {
+      "enabled": true,
+      "batchIdColumn": "バッチID",
+      "tableName": "TW230パンドラ連携",
+      "backupBeforeDelete": true,
+      "exportBeforeDelete": true,
+      "createRollbackTable": true,
+      "timeoutSeconds": 300
+    }
+  },
+  "tw230CleanupConfig": {
+    "enabled": true,
+    "batchIdColumn": "バッチID",
+    "tableName": "TW230パンドラ連携",
+    "backupBeforeDelete": true,
+    "exportBeforeDelete": true,
+    "createRollbackTable": true,
+    "timeoutSeconds": 300
+  },
+  "backupConfig": {
+    "enabled": false
+  },
+  "cleanupConfig": {
+    "enabled": false
+  },
+  "orderValidationConfig": {
+    "enabled": true,
+    "orderNumberColumn": "注文番号",
+    "excludeRelatedOnError": true,
+    "validationMode": "Strict",
+    "maxErrorRate": 10.0,
+    "reportOutputDirectory": "logs/validation_reports",
+    "reportFileNameTemplate": "order_validation_report_{DateTime:yyyyMMdd_HHmmss}.csv",
+    "detailLogFileNameTemplate": "order_validation_detail_{DateTime:yyyyMMdd_HHmmss}.txt",
+    "excludedOrdersFileNameTemplate": "excluded_orders_{DateTime:yyyyMMdd_HHmmss}.csv",
+    "batchSize": 1000,
+    "validationTimeoutSeconds": 300,
+    "includeStatistics": true,
+    "customValidationRules": [
+      {
+        "ruleId": "postal_code_format",
+        "ruleName": "郵便番号形式チェック",
+        "description": "送付先郵便番号1が5桁以上であることを確認",
+        "targetColumn": "送付先郵便番号1",
+        "validationType": "StringLength",
+        "validationPattern": "5:7",
+        "errorMessage": "送付先郵便番号1は5桁以上で入力してください",
+        "enabled": true
+      },
+      {
+        "ruleId": "required_order_number",
+        "ruleName": "注文番号必須チェック",
+        "description": "注文番号が空でないことを確認",
+        "targetColumn": "注文番号",
+        "validationType": "Required",
+        "validationPattern": "",
+        "errorMessage": "注文番号は必須項目です",
+        "enabled": true
+      }
+    ]
+  }
+}

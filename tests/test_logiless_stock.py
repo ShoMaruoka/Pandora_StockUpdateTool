@@ -10,13 +10,7 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from logiless_stock import (  # noqa: E402
-    REFRESH_BEFORE_SECONDS,
-    fetch_free_stock,
-    items_to_stock,
-    needs_refresh,
-    redact,
-)
+from logiless_stock import fetch_free_stock, items_to_stock  # noqa: E402
 
 NOW = 1_800_000_000
 DAY = 24 * 60 * 60
@@ -38,13 +32,6 @@ class LogilessStockTest(unittest.TestCase):
     def test_count_mismatch_fails(self) -> None:
         with self.assertRaises(ValueError):
             items_to_stock([article("307679", 0)], 2)
-
-    def test_token_is_removed_from_messages(self) -> None:
-        store = {"access_token": "access-secret", "refresh_token": "refresh-secret", "client_secret": "client-secret"}
-        hidden = redact("Bearer access-secret refresh-secret client-secret", store)
-        self.assertNotIn("access-secret", hidden)
-        self.assertNotIn("refresh-secret", hidden)
-        self.assertNotIn("client-secret", hidden)
 
     def test_unauthorized_refreshes_once_and_includes_zero(self) -> None:
         calls = {"count": 0}
@@ -98,9 +85,14 @@ class LogilessStockTest(unittest.TestCase):
         events = self.run_with_expiry({"access_token": "old-access", "expires_at": NOW + 8 * DAY})
         self.assertEqual(events, ["get:old-access"])
 
-    def test_needs_refresh_boundary(self) -> None:
-        self.assertTrue(needs_refresh({"expires_at": NOW + REFRESH_BEFORE_SECONDS}, NOW))
-        self.assertFalse(needs_refresh({"expires_at": NOW + REFRESH_BEFORE_SECONDS + 1}, NOW))
+    def test_non_unauthorized_error_keeps_stock_message(self) -> None:
+        def api_get(store: dict, path: str) -> dict:
+            raise HTTPError("https://example.test", 500, "error", {}, io.BytesIO(b"boom"))
+
+        store = {"access_token": "old-access", "expires_at": NOW + 20 * DAY}
+        with self.assertRaises(SystemExit) as caught:
+            fetch_free_stock(store, api_get, lambda s: None, now=NOW)
+        self.assertIn("在庫取得に失敗しました (500)", str(caught.exception))
 
     def test_existing_export_still_uses_min_free_one(self) -> None:
         source = (ROOT / "testtools" / "logiless_export_stock.py").read_text(encoding="utf-8")

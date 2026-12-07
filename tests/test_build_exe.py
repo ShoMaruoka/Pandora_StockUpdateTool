@@ -1,6 +1,7 @@
 """exe に入れるものの一覧。ビルドは動かさない。"""
 from __future__ import annotations
 
+import importlib.util
 import sys
 import unittest
 from pathlib import Path
@@ -16,6 +17,11 @@ class BuildExeTest(unittest.TestCase):
         # jpholiday は business_day の関数の中で読み込むので、確実に入れる。
         self.assertIn("jpholiday", build_exe.HIDDEN)
         self.assertIn("business_day", build_exe.HIDDEN)
+
+    def test_logiless_common_module_is_bundled(self) -> None:
+        # logiless_stock は関数の中で読み込まれ、その中で logiless_api を使う。
+        self.assertIn("logiless_api", build_exe.HIDDEN)
+        self.assertIn("logiless_stock", build_exe.HIDDEN)
 
     def test_holiday_library_is_required_to_build(self) -> None:
         self.assertIn("jpholiday", build_exe.REQUIRED)
@@ -51,6 +57,16 @@ class TargetsTest(unittest.TestCase):
 
         sys.path.insert(0, str(ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FIX）"))
         for name in build_exe.TARGETS["amazon_ship_confirm"]["hidden"]:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
+    def test_logiless_mall_import_exe(self) -> None:
+        command = build_exe.pyinstaller_command("logiless_mall_import")
+        self.assertTrue(command[-1].endswith("logiless_mall_import.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        for module in ("logiless_api", "logiless_orders", "logiless_order_csv", "logiless_tw230", "ship_source", "notify_chatwork", "pyodbc"):
+            self.assertIn(module, hidden)
+        for name in build_exe.MALL_HIDDEN:
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 

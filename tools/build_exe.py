@@ -2,6 +2,7 @@
 
     py -3 tools/build_exe.py                        dist/nightly_amazon.exe（夜間在庫更新）
     py -3 tools/build_exe.py amazon_ship_confirm    dist/amazon_ship_confirm.exe（Amazon 出荷通知）
+    py -3 tools/build_exe.py logiless_mall_import   dist/logiless_mall_import.exe（注残取込 ロジレス_mall）
 
 ビルドの前にテストを流し、失敗したら exe は作らない。
 """
@@ -20,6 +21,7 @@ HIDDEN = (
     "amazon_report",
     "business_day",
     "item_master",
+    "logiless_api",
     "logiless_stock",
     "notify_chatwork",
     "quote_stock",
@@ -40,9 +42,22 @@ SHIP_HIDDEN = (
     "wholesale_stock",
     "pyodbc",
 )
+# 注残取込（ロジレス_mall）で、関数の中で読み込むモジュール。
+MALL_HIDDEN = (
+    "logiless_api",
+    "logiless_orders",
+    "logiless_order_csv",
+    "logiless_tw230",
+    "notify_chatwork",
+    "ship_rules",
+    "ship_source",
+    "wholesale_stock",
+    "pyodbc",
+)
 TARGETS = {
     "nightly_amazon": {"script": "nightly_amazon.py", "hidden": HIDDEN},
     "amazon_ship_confirm": {"script": "amazon_ship_confirm.py", "hidden": SHIP_HIDDEN},
+    "logiless_mall_import": {"script": "logiless_mall_import.py", "hidden": MALL_HIDDEN},
 }
 DEFAULT = "nightly_amazon"
 REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")

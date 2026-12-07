@@ -1,0 +1,591 @@
+"""注残取込（logiless_mall）。ロジレスの受注を API で取り、まだ基幹に無い受注だけを
+SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Console で基幹へ取り込む。
+タスクスケジューラで 15 分ごとに動かす。
+
+    py -3 tools/logiless_mall_import.py --since "2026-12-03 08:00"   初回。この日時以降にロジレスへ登録された受注から取る
+    py -3 tools/logiless_mall_import.py                              2 回目から。前回の続きから今の 1 分前までを取る
+    py -3 tools/logiless_mall_import.py --dry-run [--since ...]      取得して output/logiless_mall/preview/<日時> へ置くだけ。
+                                                                     取り込まず、通知もせず、前回の続きの位置も進めない
+
+取得範囲（2026-12-03 決定）: 前回うまくいった回の終わり＋1秒 〜 今の 1 分前（ロジレスへの登録日時 created_at）。
+日中は手で受注を作ったり、1 つの受注を 2 つに分けたりするので、同じ受注を何度も取り直さない。
+1 つの受注を自動で扱うのは、ロジレスに登録された直後の 1 回だけ。
+- 失敗した回は位置を進めない（次の回がその分も取り直す。基幹に行がある受注は照合で外れる）
+- 取込が終わった CSV は output/logiless_mall/archive/done（失敗は failed）へ移す
+- 取込フォルダに CSV が残っていたら、前の回が途中で止まった（毎日 0:10 の再起動など）ということ。
+  その回は位置を進めていないので、残った CSV は取り込まずに archive/interrupted へ移し、今回の取り直しに任せる
+- 置いた受注は覚えておき、2 時間たっても基幹に受注が無ければ知らせる（SO9610 が作れなかった受注は二度と取らないため）
+- CSV にできなかった受注（配送方法が対応表に無いなど）も二度と取らないので、その都度知らせる
+
+設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
+    LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
+    LOGILESS_MALL_CONSOLE_EXE      CsvBatchProcessor.exe（Console 版。担当者の GUI が裏で起動しているもの）。
+                                   config/csv_profiles.json と config/tw230_mapping_merge.json がある
+                                   フォルダ（exe のフォルダか、その 1 つ上）を作業フォルダにして起動する
+    LOGILESS_MALL_CONSOLE_CONFIG   Console に渡すバッチ設定。入力元は ロジレス_mall の 1 つだけにする
+                                   （他のモールの取込フォルダを読ませない）。DB の認証情報があるのでサーバーにだけ置く
+
+通知: 認証フォルダの chatwork_logiless_mall.json（api_token と room_id）の部屋に送る。在庫更新とは別の部屋。
+--dry-run 以外では、このファイルが無ければ取り込まずに止まる。
+
+検討と決定事項: docs/注残取込自動化_検討.md の 0-1 章
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from secrets_dir import SETTINGS_PATH, app_root  # noqa: E402
+
+ROOT = app_root()
+OUTPUT_DIR = ROOT / "output" / "logiless_mall"
+ARCHIVE_DIR = OUTPUT_DIR / "archive"
+SETTLE = timedelta(minutes=1)  # 登録の反映待ち。今の 1 分前までを取る
+PLACED_CHECK_AFTER = timedelta(hours=2)  # 置いてからこれだけたっても基幹に受注が無ければ知らせる
+PLACED_FORGET_AFTER = timedelta(days=7)  # 知らせた後、これだけたったら覚えておくのをやめる
+ERROR_RENOTIFY = timedelta(hours=3)  # 同じ失敗はこの間隔でしか知らせない
+CONSOLE_TIMEOUT_SECONDS = 10 * 60  # 15 分ごとの次の回より前に終わらせる
+ARCHIVE_KEEP = timedelta(days=60)  # archive の CSV はこれより古ければ消す
+MALL_PROFILE = "ロジレス_mall"
+CHATWORK_FILE = "chatwork_logiless_mall.json"  # 認証フォルダに置く。在庫更新（chatwork.json）とは別の部屋
+FILE_PATTERN = "SalesOrderLine*.csv"
+EXCLUDE_PREFIXES = ("temp_", "backup_")
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+EXIT = {"ok": 0, "failed": 1}
+
+
+@dataclass
+class RunResult:
+    status: str = "ok"  # ok / failed
+    since: datetime | None = None
+    until: datetime | None = None
+    fetched: int = 0
+    new: int = 0
+    exists: int = 0
+    rows: int = 0
+    replaced_chars: int = 0
+    csv_path: Path | None = None
+    skipped: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)  # 置いて 2 時間たっても基幹に受注が無い
+    interrupted: list[str] = field(default_factory=list)  # 前の回が途中で止まって残った CSV
+    sp_report: "SpReport | None" = None  # 取り込んだ回の SO9610 の結果（GUI の「成功ログ」「警告・エラー」と同じ）
+    reason: str = ""
+
+
+def fetch_range(state: dict, now: datetime, since_arg: datetime | None) -> tuple[datetime, datetime]:
+    """今回取る範囲。--since があればそれから、無ければ前回の終わり＋1秒から。今の 1 分前まで。"""
+    until = now - SETTLE
+    if since_arg is not None:
+        since = since_arg
+    elif state.get("last_until"):
+        since = datetime.strptime(state["last_until"], TIME_FORMAT) + timedelta(seconds=1)
+    else:
+        raise SystemExit('初回は --since "YYYY-MM-DD HH:MM" で、どの日時以降に登録された受注から取るかを指定してください。')
+    if since > until:
+        raise SystemExit(f"取得の開始 {since:{TIME_FORMAT}} が終わり {until:{TIME_FORMAT}} より後です。")
+    return since, until
+
+
+def run(
+    *,
+    now: datetime,
+    since: datetime,
+    until: datetime,
+    input_dir: Path,
+    fetch_orders,
+    read_states,
+    state: dict,
+    import_csv=None,
+    archive_dir: Path | None = None,
+) -> RunResult:
+    """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path) は外から渡す（テストで差し替える）。
+    import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。"""
+    from logiless_order_csv import build_rows, encode_csv, write_atomic
+    from logiless_tw230 import split_new
+
+    result = RunResult(since=since, until=until)
+    if import_csv is not None:
+        # 残っているのは、前の回が取込の途中で止まった CSV。その回は位置を進めていないので、
+        # もう一度取り込むと行が二重になりうる。取り込まずに外し、今回の取り直し（照合つき）に任せる
+        result.interrupted = [move_to(path, archive_dir / "interrupted").name for path in waiting_files(input_dir)]
+
+    orders = fetch_orders(since, until)
+    result.fetched = len(orders)
+    placed: dict = state.setdefault("placed", {})
+    codes = [order["code"] for order in orders]
+    states = read_states(list(dict.fromkeys(codes + list(placed)))) if (codes or placed) else {}
+    new, exists, pending = split_new(orders, states)
+    result.new, result.exists = len(new), len(exists) + len(pending)
+    for order in pending:  # 行はあるが受注になっていない（取込が途中で止まったなど）。次の SO9610 を待ち、できなければ知らせる
+        placed.setdefault(order["code"], {"placed_at": now.strftime(TIME_FORMAT), "notified": False})
+
+    rows, result.skipped = build_rows(new)
+    result.rows = len(rows)
+    if rows:
+        payload, result.replaced_chars = encode_csv(rows)
+        result.csv_path = write_atomic(input_dir, f"SalesOrderLine-{now:%Y%m%d%H%M%S}.csv", payload)
+        if import_csv is not None:
+            try:
+                result.sp_report = import_csv(result.csv_path)
+            except SystemExit:
+                result.csv_path = move_to(result.csv_path, archive_dir / "failed")
+                raise  # 位置を進めない。次の回が取り直し、行が入った受注は照合で外れる
+            result.csv_path = move_to(result.csv_path, archive_dir / "done")
+        for code in dict.fromkeys(row["受注コード"] for row in rows):
+            placed[code] = {"placed_at": now.strftime(TIME_FORMAT), "notified": False}
+    result.missing = check_placed(state, states, now)
+    state["last_until"] = until.strftime(TIME_FORMAT)
+    return result
+
+
+def move_to(path: Path, folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / path.name
+    if target.exists():
+        target = folder / f"{path.stem}_{datetime.now():%H%M%S%f}{path.suffix}"
+    path.replace(target)
+    return target
+
+
+def prune_archive(archive_dir: Path, now: datetime) -> None:
+    if not archive_dir.exists():
+        return
+    limit = (now - ARCHIVE_KEEP).timestamp()
+    for path in archive_dir.glob("*/*.csv"):
+        try:
+            if path.stat().st_mtime < limit:
+                path.unlink()
+        except OSError:
+            pass
+
+
+CONSOLE_NEEDS = ("config/csv_profiles.json", "config/tw230_mapping_merge.json")
+
+
+def console_workdir(exe: Path) -> Path:
+    """Console を起動するときの作業フォルダ。Console は変換プロファイルと TW230 の対応表を
+    作業フォルダからの相対パス（config\\...）で探す。担当者の PC と同じ「ツール\\bin\\CsvBatchProcessor.exe ＋
+    ツール\\config\\」の置き方ならツールのフォルダ、exe の横に config\\ があれば exe のフォルダ。"""
+    for folder in (exe.parent, exe.parent.parent):
+        if all((folder / name).is_file() for name in CONSOLE_NEEDS):
+            return folder
+    raise SystemExit(f"CsvBatchProcessor の {' と '.join(CONSOLE_NEEDS)} が、{exe.parent} にもその 1 つ上にもありません。")
+
+
+def console_importer(exe: Path, config: Path, log, workdir: Path | None = None, timeout: int = CONSOLE_TIMEOUT_SECONDS, runner=subprocess.run):
+    """CsvBatchProcessor（Console 版）で取込フォルダを取り込む関数を返す。失敗は SystemExit。"""
+    workdir = exe.parent if workdir is None else workdir
+
+    def import_csv(csv_path: Path) -> "SpReport":
+        command = [str(exe), "--config", str(config)]
+        try:
+            # stdin を空にして、確認の入力待ちで止まらないようにする
+            done = runner(command, cwd=str(workdir), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"CsvBatchProcessor が {timeout // 60} 分で終わらなかったので止めました: {csv_path.name}")
+        except OSError as exc:
+            raise SystemExit(f"CsvBatchProcessor を起動できません: {exc}")
+        output = mask_secrets(decode_output((done.stdout or b"") + (done.stderr or b"")))
+        log.write(f"console {csv_path.name} 終了コード {done.returncode}\n{output}")
+        if done.returncode != 0:
+            raise SystemExit(f"CsvBatchProcessor が失敗しました（終了コード {done.returncode}）: {last_error_line(output)}")
+        return parse_sp_results(output)
+
+    return import_csv
+
+
+SP_HEADERS = ("区分,受注番号,注文番号,明細番号,WebCD,内容", "区分,受注番号,注文番号,明細数", "区分,注文番号,明細番号,WebCD,内容")
+SP_COLUMNS = ["区分", "受注番号", "注文番号", "明細番号", "WebCD", "内容"]
+REPORT_LIST_LIMIT = 20  # 投稿の本文に並べる警告・エラーの行数。超えた分は添付の CSV で見る
+
+
+@dataclass
+class SpReport:
+    """SO9610 が PRINT で出す結果。GUI の「✅ 成功ログ」と「⚠️ 警告・エラー」のタブと同じ分け方。"""
+
+    successes: list[dict] = field(default_factory=list)  # 受注番号・注文番号・明細数
+    warnings: list[dict] = field(default_factory=list)  # 区分・受注番号・注文番号・明細番号・WebCD・内容
+
+
+def parse_sp_results(output: str) -> SpReport:
+    """Console の出力から SO9610 の結果行を拾う（GUI の CSV 結果の読み方に合わせる）。
+    成功は「成功,受注番号,注文番号,明細数」、それ以外は「区分,受注番号,注文番号,明細番号,WebCD,内容」。
+    Console は同じ結果を「 | 」区切りでもう一度出すが、そちらは読まない。"""
+    report = SpReport()
+    seen: set[tuple] = set()
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line in SP_HEADERS or " | " in line:
+            continue
+        parts = line.split(",", 5)
+        category = parts[0]
+        if not category or len(category) > 20 or re.search(r"[\s:：=\[\]]", category):
+            continue
+        if category == "成功" and len(parts) == 4 and parts[1].isdigit() and parts[3].isdigit():
+            row = {"受注番号": parts[1], "注文番号": parts[2], "明細数": parts[3]}
+            target = report.successes
+        elif len(parts) == 6 and (parts[1] == "" or parts[1].isdigit()) and parts[2]:
+            row = dict(zip(SP_COLUMNS, parts))
+            target = report.warnings
+        else:
+            continue
+        key = (category, *row.values())
+        if key not in seen:
+            seen.add(key)
+            target.append(row)
+    return report
+
+
+def build_import_report(result: RunResult) -> dict | None:
+    """取り込んだ回の結果を、GUI の画面と同じ中身で Chatwork に出す（CSV 付き）。"""
+    report = result.sp_report
+    if report is None:
+        return None
+    name = result.csv_path.name if result.csv_path else ""
+    title = f"注残取込（ロジレス_mall）の取込結果: 成功 {len(report.successes)} 件／警告・エラー {len(report.warnings)} 件（{name}）"
+    lines = [title]
+    if report.warnings:
+        lines.append("")
+        lines.append("【警告・エラー】区分 / 受注番号 / 注文番号 / 明細番号 / WebCD / 内容")
+        for row in report.warnings[:REPORT_LIST_LIMIT]:
+            lines.append(" / ".join(row[column] or "-" for column in SP_COLUMNS))
+        if len(report.warnings) > REPORT_LIST_LIMIT:
+            lines.append(f"ほか {len(report.warnings) - REPORT_LIST_LIMIT} 件は添付の CSV")
+    if report.successes:
+        lines.append("")
+        lines.append("【成功】受注番号 / 注文番号 / 明細数")
+        for row in report.successes[:REPORT_LIST_LIMIT]:
+            lines.append(f"{row['受注番号']} / {row['注文番号']} / {row['明細数']}")
+        if len(report.successes) > REPORT_LIST_LIMIT:
+            lines.append(f"ほか {len(report.successes) - REPORT_LIST_LIMIT} 件は添付の CSV")
+    if not report.successes and not report.warnings:
+        lines.append("SO9610 の結果行が出力にありませんでした。ログの console の行を確認してください。")
+    return {"message": "\n".join(lines), "csv": report_csv(report), "filename": f"so9610_result_{Path(name).stem or 'run'}.csv"}
+
+
+def report_csv(report: SpReport) -> bytes:
+    """GUI の「警告・エラーCSV」と同じ 6 列。成功の行も同じ列にそろえ、明細数は内容に入れる。"""
+    import csv
+    import io
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(SP_COLUMNS)
+    for row in report.warnings:
+        writer.writerow([row[column] for column in SP_COLUMNS])
+    for row in report.successes:
+        writer.writerow(["成功", row["受注番号"], row["注文番号"], "", "", f"明細数 {row['明細数']}"])
+    return buffer.getvalue().encode("utf-8-sig")
+
+
+def decode_output(data: bytes) -> str:
+    for encoding in ("utf-8", "cp932"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    return data.decode("utf-8", errors="replace")
+
+
+def mask_secrets(text: str) -> str:
+    return re.sub(r"(?i)((?:password|pwd)\s*=)[^;\"\s]*", r"\1***", text)
+
+
+def last_error_line(output: str) -> str:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    errors = [line for line in lines if re.search(r"(?i)error|fail|エラー|失敗|例外", line)]
+    return (errors or lines or ["出力なし"])[-1][:300]
+
+
+def check_console_config(config_path: Path, input_dir: Path) -> None:
+    """Console の設定が、この取込フォルダの ロジレス_mall だけを読むことを確かめる。
+    他のモールの入力元が入っていると、担当者が手で置いた CSV まで 15 分ごとに取り込んでしまう。"""
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        # 位置と理由だけを出す。中身（接続文字列）は出さない。
+        raise SystemExit(f"Console の設定が JSON として読めません: {config_path}（{exc.lineno} 行 {exc.colno} 文字目: {exc.msg}）")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Console の設定が読めません: {config_path} ({type(exc).__name__})")
+    sources = config.get("inputSources") or []
+    names = [source.get("profileName") for source in sources]
+    if names != [MALL_PROFILE] or config.get("inputFolders"):
+        raise SystemExit(f"Console の設定の入力元は {MALL_PROFILE} の 1 つだけにしてください: {config_path}（今は {names}）")
+    configured = Path(sources[0].get("inputPath") or "")
+    if os.path.normcase(os.path.abspath(configured)) != os.path.normcase(os.path.abspath(input_dir)):
+        raise SystemExit(f"Console の設定の inputPath（{configured}）が LOGILESS_MALL_INPUT_DIR（{input_dir}）と違います。")
+    if not (config.get("tw230Config") or {}).get("enabled"):
+        raise SystemExit(f"Console の設定で tw230Config が有効になっていません（基幹へ入りません）: {config_path}")
+
+
+def check_placed(state: dict, states: dict, now: datetime) -> list[str]:
+    """置いた受注のうち、基幹に受注ができたものは忘れ、2 時間たっても無いものを 1 回だけ返す。"""
+    placed: dict = state.setdefault("placed", {})
+    missing = []
+    from logiless_tw230 import DONE, EXISTS
+
+    for code, info in list(placed.items()):
+        if states.get(code) in (DONE, EXISTS):  # SP 未処理（行だけある）はまだ忘れない。SP が作れずに行を消すことがある
+            del placed[code]
+            continue
+        age = now - datetime.strptime(info["placed_at"], TIME_FORMAT)
+        if age >= PLACED_CHECK_AFTER and not info.get("notified"):
+            missing.append(code)
+            info["notified"] = True
+        elif info.get("notified") and age >= PLACED_FORGET_AFTER:
+            del placed[code]
+    return missing
+
+
+def base_orders_since(state: dict, since: datetime) -> datetime:
+    """基幹の受注（T610）を何日から読むか。取得の開始と、追跡中で一番古く置いた受注の早い方の前日。受注日は日付だけなので 0 時にする。"""
+    oldest = since
+    for info in (state.get("placed") or {}).values():
+        oldest = min(oldest, datetime.strptime(info["placed_at"], TIME_FORMAT))
+    return (oldest - timedelta(days=1)).replace(hour=0, minute=0, second=0)
+
+
+def waiting_files(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    files = [path for path in folder.glob(FILE_PATTERN) if not path.name.startswith(EXCLUDE_PREFIXES)]
+    return sorted(files, key=lambda path: path.stat().st_mtime)
+
+
+def build_notices(result: RunResult, state: dict, now: datetime) -> list[str]:
+    """Chatwork に出す文面。同じ失敗を 15 分ごとに流さない。state を書き換える。"""
+    notices: list[str] = []
+    error = state.get("error")
+    if result.status == "failed":
+        last = datetime.strptime(error["notified_at"], TIME_FORMAT) if error else None
+        if not error or error.get("message") != result.reason or now - last >= ERROR_RENOTIFY:
+            notices.append(f"注残取込（ロジレス_mall）が失敗しました。15分ごとに再試行し、取れなかった分は次の回で取ります。理由: {result.reason}")
+            state["error"] = {"message": result.reason, "since": (error or {}).get("since") or now.strftime(TIME_FORMAT), "notified_at": now.strftime(TIME_FORMAT)}
+        return notices
+    if error:
+        notices.append(f"注残取込（ロジレス_mall）が復旧しました（{error.get('since')} から失敗していました）。")
+        state.pop("error", None)
+    if result.skipped:
+        notices.append("注残取込（ロジレス_mall）: CSV にできなかった受注があります。自動では取り直さないので、手で受注を作ってください。\n" + "\n".join(result.skipped))
+    if result.missing:
+        notices.append(
+            f"注残取込（ロジレス_mall）: CSV に入れてから {int(PLACED_CHECK_AFTER.total_seconds() // 3600)} 時間たっても、基幹に受注が無い受注があります。"
+            "取込の失敗や商品の未登録を確認してください。自動では取り直しません。\n" + "\n".join(result.missing)
+        )
+    if result.replaced_chars:
+        notices.append(f"注残取込（ロジレス_mall）: CP932 に無い文字 {result.replaced_chars} 文字を ? にしました。{result.csv_path.name if result.csv_path else ''}")
+    return notices
+
+
+SETTING_KEYS = {
+    "input_dir": "LOGILESS_MALL_INPUT_DIR",
+    "console_exe": "LOGILESS_MALL_CONSOLE_EXE",
+    "console_config": "LOGILESS_MALL_CONSOLE_CONFIG",
+}
+
+
+def load_settings(path: Path = SETTINGS_PATH) -> dict:
+    data = json.loads(Path(path).read_text(encoding="utf-8")) if Path(path).exists() else {}
+    return {name: str(data.get(key) or "").strip() for name, key in SETTING_KEYS.items()}
+
+
+def resolve_import(settings: dict) -> tuple[Path, Path, Path, Path]:
+    """本番の回に要るもの（取込フォルダ・Console・その設定・作業フォルダ）を確かめて返す。"""
+    for name, key in SETTING_KEYS.items():
+        if not settings.get(name):
+            raise SystemExit(f"settings.json に {key} がありません。")
+    input_dir, exe, config = (Path(settings[name]) for name in ("input_dir", "console_exe", "console_config"))
+    if not input_dir.is_dir():
+        raise SystemExit(f"取込フォルダがありません: {input_dir}")
+    if not exe.is_file():
+        raise SystemExit(f"CsvBatchProcessor.exe がありません: {exe}")
+    check_console_config(config, input_dir)
+    return input_dir, exe, config, console_workdir(exe)
+
+
+def parse_since(args: list[str]) -> datetime | None:
+    if "--since" not in args:
+        return None
+    index = args.index("--since")
+    text = args[index + 1].strip() if index + 1 < len(args) else ""
+    for fmt in (TIME_FORMAT, "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise SystemExit(f'--since は "YYYY-MM-DD HH:MM" の形で指定してください: {text!r}')
+
+
+def load_state(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError):
+        raise SystemExit(f"状態ファイルが読めません。中身を確認してください: {path}")
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    from logiless_api import file_lock
+
+    log = _Log(OUTPUT_DIR / "logs" / f"logiless_mall_{datetime.now():%Y%m%d}.log")
+    try:
+        with file_lock(OUTPUT_DIR / "run.lock", timeout=0):
+            log.write(f"start {datetime.now():{TIME_FORMAT}} args {' '.join(args)}")
+            code = _main(args, log)
+            log.write(f"exit {code}")
+            return code
+    except SystemExit as exc:
+        if isinstance(exc.code, str) and exc.code.startswith("ロックを取れませんでした"):
+            log.write(f"{datetime.now():{TIME_FORMAT}} 前の回がまだ動いているので、今回は何もしません。")
+            return EXIT["ok"]
+        raise
+
+
+def _main(args: list[str], log) -> int:
+    dry_run = "--dry-run" in args
+    now = datetime.now().replace(microsecond=0)
+    state_path = OUTPUT_DIR / "state.json"
+    connection = None
+    state: dict = {}
+    loaded = False  # 状態ファイルを読めなかったときは書き戻さない（前回の続きの位置を消さない）
+    try:
+        state = load_state(state_path)
+        loaded = True
+        since, until = fetch_range(state, now, parse_since(args))
+        if dry_run:
+            state = json.loads(json.dumps(state))  # dry-run は書き戻さない
+        import_csv = None
+        if dry_run:
+            input_dir = OUTPUT_DIR / "preview" / f"{now:%Y%m%d_%H%M%S}"
+        else:
+            input_dir, exe, console_config, workdir = resolve_import(load_settings())
+            chatwork_config()  # 通知先が無いまま取り込むと「手で受注を作って」が届かないので、先に止める
+            import_csv = console_importer(exe, console_config, log, workdir)
+            prune_archive(ARCHIVE_DIR, now)
+
+        from logiless_api import api_get, load_store, refresh_access_token
+        from logiless_orders import fetch_orders
+        from logiless_tw230 import read_states
+        from ship_source import connect
+        from wholesale_stock import load_config, redact
+
+        store = load_store()
+        config = load_config()
+        try:
+            connection = connect(config)
+            cursor = connection.cursor()
+        except Exception as exc:
+            raise SystemExit("販売管理に接続できません: " + redact(str(exc), config)) from exc
+        orders_since = base_orders_since(state, since)
+        result = run(
+            now=now,
+            since=since,
+            until=until,
+            input_dir=input_dir,
+            fetch_orders=lambda s, u: fetch_orders(store, api_get, refresh_access_token, since=s, until=u),
+            read_states=lambda codes: read_states(cursor, codes, orders_since),
+            state=state,
+            import_csv=import_csv,
+            archive_dir=ARCHIVE_DIR,
+        )
+    except (Exception, SystemExit) as exc:
+        result = RunResult(status="failed", reason=_public_reason(exc))
+        if not isinstance(exc, SystemExit):
+            log.write(traceback.format_exc())
+    finally:
+        if connection is not None:
+            connection.close()
+
+    log.write(_summary(result))
+    notices = [{"message": text, "csv": None, "filename": None} for text in build_notices(result, state, now)]
+    report = build_import_report(result)
+    if report is not None:
+        notices.insert(0, report)
+    for notice in notices:
+        log.write("notice " + notice["message"])
+    if not dry_run:
+        _deliver(notices, log)
+        if loaded:
+            save_state(state_path, state)
+    return EXIT["failed"] if result.status == "failed" else EXIT["ok"]
+
+
+def _summary(result: RunResult) -> str:
+    if result.status == "failed":
+        return f"失敗: {result.reason}"
+    span = f"{result.since:{TIME_FORMAT}} 〜 {result.until:{TIME_FORMAT}}"
+    placed = f"CSV {result.csv_path}（{result.rows} 行）" if result.csv_path else "新しい受注なし（CSV は置かない）"
+    interrupted = f" 途中で止まった前の回の CSV を外しました: {', '.join(result.interrupted)}" if result.interrupted else ""
+    return (
+        f"登録 {span} / 取得 {result.fetched} 件 / 新規 {result.new} 件 / 基幹にあり {result.exists} 件 / "
+        f"CSV にできない {len(result.skipped)} 件 / 2時間たっても基幹に無い {len(result.missing)} 件。{placed}{interrupted}"
+    )
+
+
+def chatwork_path() -> Path:
+    from secrets_dir import config_path
+
+    return config_path(CHATWORK_FILE)
+
+
+def chatwork_config(path: Path | None = None) -> dict:
+    """注残取込用の Chatwork の部屋（在庫更新の chatwork.json とは別）。無ければ SystemExit。"""
+    from notify_chatwork import load_config
+
+    return load_config(chatwork_path() if path is None else path)
+
+
+def _deliver(notices: list[dict], log) -> None:
+    if not notices:
+        return
+    try:
+        from notify_chatwork import post_chatwork
+
+        config = chatwork_config()
+        for notice in notices:
+            post_chatwork(config, notice)
+    except (Exception, SystemExit) as exc:  # 通知の失敗で、取込の結果は変えない
+        log.write(f"通知に失敗しました: {_public_reason(exc)}")
+
+
+def _public_reason(exc: BaseException) -> str:
+    if isinstance(exc, SystemExit):
+        return str(exc.code)
+    return f"{type(exc).__name__}: {exc}"
+
+
+class _Log:
+    """画面と日ごとのログファイルの両方に書く。15 分ごとに動くので、1 日 1 ファイルに追記する。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def write(self, text: str) -> None:
+        print(text)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            bom = "" if self.path.exists() else "﻿"  # メモ帳で文字化けしないよう、新しいファイルにだけ付ける
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(bom + text + "\n")
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
