@@ -23,6 +23,9 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
   住所が入った回で取り込む（2026-12-08 決定）。郵便番号が空だと TW230 に入らず、Console は正常終了のまま黙って捨てるため。
   仮注文は早ければ 1〜2 時間、遅いと 1 週間ほどで解消するので、8 日たっても住所が入らなければ 1 回知らせる（保留は続ける）。
   取消などで取り込めなくなった受注は保留から外して知らせる
+- 着日指定が無い受注は、CSV の お届け希望日 に着日を入れる（2026-12-08 担当者の要望。SO9610 はそれを希望納期にする）。
+  営業日の 14:00 より前の注文はその日、14:00 以降（ちょうども含む）と休業日（土日・祝日・T007CM休業日）の注文は
+  次の営業日に出荷するとして、着日はその翌日（土曜・祝日でもよい）。基準はモールの注文日時（logiless_order_csv.default_arrival_date）
 
 設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
     LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
@@ -125,6 +128,7 @@ def run(
     import_csv=None,
     archive_dir: Path | None = None,
     fetch_held=None,
+    closed_day=None,
 ) -> RunResult:
     """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path)・fetch_held(codes) は外から渡す（テストで差し替える）。
     import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。
@@ -167,7 +171,7 @@ def run(
     # 郵便番号が空の受注（Amazon の仮注文）は TW230 に入らず、Console は黙って捨てる。住所が入るまで保留する
     awaiting = [order for order in new if awaits_address(order)]
     ready = [order for order in new if not awaits_address(order)]
-    rows, result.skipped = build_rows(ready)
+    rows, result.skipped = build_rows(ready, closed_day, now)  # 着日指定が無い受注に着日を入れる
     result.rows = len(rows)
     if rows:
         payload, result.replaced_chars = encode_csv(rows)
@@ -422,14 +426,18 @@ def report_closed_checker(cursor, log):
     読めなければ営業日として扱う（通知が遅れるより、ためずに送るほうがよい）。"""
     from business_day import closed_reason, read_closed
 
+    known: dict[date, bool] = {}  # 着日の計算で同じ日を何度も聞くので、1 回の中では覚えておく
+
     def company_closed(day: date) -> bool:
         if cursor is None:
             return False
-        try:
-            return read_closed(cursor, day)
-        except Exception as exc:
-            log.write(f"休業日（T007CM休業日）を読めなかったので、営業日として扱います: {type(exc).__name__}")
-            return False
+        if day not in known:
+            try:
+                known[day] = read_closed(cursor, day)
+            except Exception as exc:
+                log.write(f"休業日（T007CM休業日）を読めなかったので、営業日として扱います: {type(exc).__name__}")
+                known[day] = False
+        return known[day]
 
     return lambda day: closed_reason(day, company_closed) is not None
 
@@ -683,6 +691,7 @@ def _main(args: list[str], log) -> int:
             import_csv=import_csv,
             archive_dir=ARCHIVE_DIR,
             fetch_held=lambda codes: fetch_orders_by_code(store, api_get, refresh_access_token, codes),
+            closed_day=report_closed_checker(cursor, log),
         )
     except (Exception, SystemExit) as exc:
         result = RunResult(status="failed", reason=_public_reason(exc))

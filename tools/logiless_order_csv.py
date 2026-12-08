@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 COLUMNS = [
@@ -55,6 +56,7 @@ LINE_STATUS_NAMES = {
 }
 # CP932 に無いが、よく似た CP932 の文字がある文字。
 CP932_SUBSTITUTES = str.maketrans({"〜": "～", "−": "－", "‖": "∥", "¢": "￠", "£": "￡", "¬": "￢", "—": "―"})
+SHIP_CUTOFF = time(14, 0)  # 営業日のこの時刻より前の注文はその日に出荷する（着日指定が無い受注の着日の計算）
 ENCODING = "cp932"
 TEMP_PREFIX = "temp_"  # 取込側の excludePattern（temp_*）に当たるので、書きかけを拾われない
 
@@ -63,7 +65,38 @@ class OrderSkipped(ValueError):
     """この受注だけ CSV にしない（他の受注は続ける）。"""
 
 
-def order_rows(order: dict) -> list[dict]:
+def default_arrival_date(ordered_at: datetime, closed) -> date:
+    """着日指定が無い受注の着日（2026-12-08 担当者の要望）。closed(day) は休業日（土日・祝日・会社休業日）なら True。
+    営業日の SHIP_CUTOFF より前の注文はその日に出荷、それ以降（ちょうども含む）と休業日の注文は次の営業日に出荷する。
+    着日は出荷日の翌日（土曜・祝日でもよい）。基準はモールの注文日時。"""
+    ship = ordered_at.date()
+    if ordered_at.time() >= SHIP_CUTOFF or closed(ship):
+        ship += timedelta(days=1)
+        for _ in range(60):  # 年末年始などの連休でも抜けられる日数
+            if not closed(ship):
+                break
+            ship += timedelta(days=1)
+    return ship + timedelta(days=1)
+
+
+def _arrival_text(ordered_at, closed, now: datetime | None) -> str:
+    """注文日時が読めなければ空（SO9610 が実行日の翌日にする）。
+    住所待ちで何日か保留した受注は、注文日時からだと着日が今日以前になる。そのときは取り込む時点から数える。"""
+    if closed is None:
+        return ""
+    try:
+        when = datetime.strptime(_text(ordered_at).strip()[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return ""
+    arrival = default_arrival_date(when, closed)
+    if now is not None and arrival <= now.date():
+        arrival = default_arrival_date(now, closed)
+    return arrival.strftime("%Y-%m-%d")
+
+
+def order_rows(order: dict, closed=None, now: datetime | None = None) -> list[dict]:
+    """closed(day) を渡すと、着日指定が無い受注に default_arrival_date の着日を入れる（渡さなければ空のまま）。
+    now（取り込む時刻）を渡すと、着日が今日以前になる受注は now から数え直す。"""
     code = str(order.get("code") or "").strip()
     method = DELIVERY_METHODS.get(str(order.get("delivery_method") or ""))
     if method is None:
@@ -94,7 +127,7 @@ def order_rows(order: dict) -> list[dict]:
         "お届け先 住所3": _text(delivery.get("recipient_address3")),
         "お届け先 電話番号": _text(order.get("recipient_phone")),
         "配送方法": method,
-        "お届け希望日": _text(delivery.get("delivery_preferred_date")),
+        "お届け希望日": _text(delivery.get("delivery_preferred_date")).strip() or _arrival_text(order.get("ordered_at"), closed, now),
         "お届け希望時間帯": _text(delivery.get("delivery_preferred_time_zone")),
         "購入者による備考": _text(order.get("buyer_comment")),
         "受注日時": _text(order.get("ordered_at")),
@@ -123,13 +156,13 @@ def order_rows(order: dict) -> list[dict]:
     return rows
 
 
-def build_rows(orders: list[dict]) -> tuple[list[dict], list[str]]:
-    """全受注の行と、CSV にしなかった受注の理由。"""
+def build_rows(orders: list[dict], closed=None, now: datetime | None = None) -> tuple[list[dict], list[str]]:
+    """全受注の行と、CSV にしなかった受注の理由。closed・now は order_rows と同じ。"""
     rows: list[dict] = []
     skipped: list[str] = []
     for order in orders:
         try:
-            rows.extend(order_rows(order))
+            rows.extend(order_rows(order, closed, now))
         except OrderSkipped as exc:
             skipped.append(str(exc))
     return rows, skipped

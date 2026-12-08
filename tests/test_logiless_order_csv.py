@@ -6,15 +6,18 @@ import io
 import sys
 import tempfile
 import unittest
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+from business_day import closed_reason  # noqa: E402
 from logiless_order_csv import (  # noqa: E402
     COLUMNS,
     OrderSkipped,
     build_rows,
+    default_arrival_date,
     encode_csv,
     order_rows,
     to_cp932,
@@ -115,6 +118,74 @@ class OrderRowsTest(unittest.TestCase):
         self.assertEqual({r["受注コード"] for r in rows}, {"y"})
         self.assertEqual(len(skipped), 1)
         self.assertIn("x", skipped[0])
+
+
+def closed(company=()):
+    """土日・祝日（jpholiday）と、渡した会社休業日を休業日にする。"""
+    return lambda day: closed_reason(day, lambda d: d in company) is not None
+
+
+def no_date(**overrides) -> dict:
+    deliveries = [{"recipient_address3": "101号", "delivery_preferred_date": None, "delivery_preferred_time_zone": None}]
+    return sample_order(outbound_deliveries=deliveries, **overrides)
+
+
+class DefaultArrivalTest(unittest.TestCase):
+    """着日指定が無い受注の着日（2026-12-08 担当者の要望）。
+    営業日の 14:00 より前の注文はその日に出荷、14:00 以降と休業日の注文は次の営業日に出荷し、着日は出荷日の翌日。
+    着日は土曜・祝日でもよい。14:00 ちょうどは翌日扱い。基準はモールの注文日時。"""
+
+    def arrival(self, text: str, company=()) -> date:
+        return default_arrival_date(datetime.strptime(text, "%Y-%m-%d %H:%M"), closed(company))
+
+    def test_examples_from_the_request(self) -> None:
+        self.assertEqual(self.arrival("2026-12-08 14:00"), date(2026, 12, 10))  # 火曜 14:00 → 水曜出荷
+        self.assertEqual(self.arrival("2026-12-11 14:00"), date(2026, 12, 15))  # 金曜 14:00 → 月曜出荷
+        self.assertEqual(self.arrival("2026-12-13 10:00"), date(2026, 12, 15))  # 日曜 → 月曜出荷
+
+    def test_before_two_ships_the_same_day(self) -> None:
+        self.assertEqual(self.arrival("2026-12-08 13:59"), date(2026, 12, 9))
+        self.assertEqual(self.arrival("2026-12-11 13:59"), date(2026, 12, 12))  # 金曜の昼までは土曜着
+
+    def test_saturday_order_ships_on_monday(self) -> None:
+        self.assertEqual(self.arrival("2026-12-12 09:00"), date(2026, 12, 15))
+
+    def test_public_holiday_and_company_holiday_are_skipped(self) -> None:
+        # 2026-11-23（月）は勤労感謝の日。土曜の注文は火曜出荷、水曜着
+        self.assertEqual(self.arrival("2026-11-21 09:00"), date(2026, 11, 25))
+        # 会社休業日（T007CM休業日）も出荷しない
+        # 12/29（火）15:00。12/30・31 は会社休業日、1/1 は元日、1/2・3 は土日なので 1/4（月）出荷
+        self.assertEqual(self.arrival("2026-12-29 15:00", company={date(2026, 12, 30), date(2026, 12, 31)}), date(2027, 1, 5))
+        self.assertEqual(self.arrival("2026-12-28 15:00", company={date(2026, 12, 29)}), date(2026, 12, 31))
+
+    def test_arrival_may_be_a_holiday(self) -> None:
+        # 金曜 11/20 の午前の注文は金曜出荷、土曜着（着日は休業日でもよい）
+        self.assertEqual(self.arrival("2026-11-20 09:00"), date(2026, 11, 21))
+
+    def test_rows_get_the_date_only_when_none_was_chosen(self) -> None:
+        row = order_rows(no_date(ordered_at="2026-12-08 14:00:00"), closed())[0]
+        self.assertEqual(row["お届け希望日"], "2026-12-10")
+        chosen = order_rows(sample_order(ordered_at="2026-12-08 14:00:00"), closed())[0]
+        self.assertEqual(chosen["お届け希望日"], "2026-12-04")  # お客様の指定はそのまま
+        no_delivery = order_rows(sample_order(outbound_deliveries=[], ordered_at="2026-12-08 09:00:00"), closed())[0]
+        self.assertEqual(no_delivery["お届け希望日"], "2026-12-09")
+
+    def test_without_calendar_or_order_time_the_date_stays_blank(self) -> None:
+        # 休業日が分からないときと、注文日時が読めないときは空のまま（SO9610 が実行日の翌日にする）
+        self.assertEqual(order_rows(no_date())[0]["お届け希望日"], "")
+        self.assertEqual(order_rows(no_date(ordered_at=""), closed())[0]["お届け希望日"], "")
+
+    def test_late_resolved_order_counts_from_the_import_time(self) -> None:
+        # 住所待ちで保留した仮注文。月曜 10:00 の注文が木曜 11:00 に解消したら、火曜着ではなく金曜着
+        late = no_date(ordered_at="2026-12-07 10:00:00")
+        self.assertEqual(order_rows(late, closed(), datetime(2026, 12, 10, 11, 0))[0]["お届け希望日"], "2026-12-11")
+        # 前日の夜の注文を日付が変わってから取り込んでも、着日が先なら注文日時のまま
+        night = no_date(ordered_at="2026-12-07 23:59:00")
+        self.assertEqual(order_rows(night, closed(), datetime(2026, 12, 8, 0, 2))[0]["お届け希望日"], "2026-12-09")
+
+    def test_build_rows_passes_the_calendar(self) -> None:
+        rows, _ = build_rows([no_date(ordered_at="2026-12-13 10:00:00")], closed())
+        self.assertEqual({row["お届け希望日"] for row in rows}, {"2026-12-15"})
 
 
 class EncodeTest(unittest.TestCase):

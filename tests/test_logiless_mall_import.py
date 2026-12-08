@@ -125,6 +125,17 @@ class RunTest(unittest.TestCase):
         self.assertEqual(state["last_until"], "2026-12-03 12:14:00")
         self.assertEqual(sorted(state["placed"]), ["new-1", "pending-1"])  # 行だけある受注も、受注になるまで見張る
 
+    def test_arrival_date_is_filled_with_the_calendar(self) -> None:
+        deliveries = [{"recipient_address3": "", "delivery_preferred_date": None, "delivery_preferred_time_zone": None}]
+        order = sample_order(code="new-1", ordered_at="2026-12-03 14:05:00", outbound_deliveries=deliveries)
+        since, until = fetch_range({}, NOW, datetime(2026, 12, 3, 12, 0))
+        result = run(
+            now=NOW, since=since, until=until, input_dir=self.folder, fetch_orders=lambda s, u: [order], read_states=lambda c: {},
+            state={}, closed_day=lambda day: day.weekday() >= 5,
+        )
+        text = result.csv_path.read_bytes().decode("cp932")
+        self.assertIn('"2026-12-05"', text)  # 木曜 14:05 → 金曜出荷 → 土曜着
+
     def test_no_new_orders_writes_nothing_but_advances(self) -> None:
         result, state, calls = self.go([sample_order(code="done-1")], {"done-1": DONE})
         self.assertIsNone(result.csv_path)
