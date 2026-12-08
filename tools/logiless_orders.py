@@ -54,6 +54,28 @@ def fetch_orders(store: dict, api_get, refresh, *, since: datetime, until: datet
     return check_orders(orders, total)
 
 
+def code_path(code: str) -> str:
+    """受注コード 1 つで引く。伝票ステータスや登録日時では絞らない（住所待ちで保留した受注の読み直し用）。"""
+    return "/sales_orders?" + urlencode({"limit": 5, "code": code})
+
+
+def fetch_orders_by_code(store: dict, api_get, refresh, codes, *, now: float | None = None, sleep=time.sleep) -> dict[str, dict]:
+    """受注コードごとに 1 回ずつ引く。受注コードが完全に一致した受注だけを返す（見つからなければ入れない）。"""
+    codes = list(codes)
+    if not codes:
+        return {}
+    refresh_if_needed(store, refresh, now)
+    found: dict[str, dict] = {}
+    for index, code in enumerate(codes):
+        if index:
+            sleep(PAGE_INTERVAL_SECONDS)
+        body = get_with_retry(store, code_path(code), api_get, refresh, "保留中の受注の取得")
+        for order in body.get("data") or []:
+            if str(order.get("code") or "").strip() == code:
+                found[code] = order
+    return found
+
+
 def check_orders(orders: list[dict], total_count: int) -> list[dict]:
     codes = [str(order.get("code") or "").strip() for order in orders]
     if any(not code for code in codes):

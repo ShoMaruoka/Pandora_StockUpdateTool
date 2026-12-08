@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from logiless_orders import DOCUMENT_STATUSES, check_orders, fetch_orders, orders_path  # noqa: E402
+from logiless_orders import DOCUMENT_STATUSES, check_orders, code_path, fetch_orders, fetch_orders_by_code, orders_path  # noqa: E402
 
 SINCE = datetime(2026, 11, 29, 16, 30, 0)
 UNTIL = datetime(2026, 12, 2, 16, 30, 0)
@@ -66,6 +66,36 @@ class FetchOrdersTest(unittest.TestCase):
 
     def test_empty_is_fine(self) -> None:
         self.assertEqual(check_orders([], 0), [])
+
+
+class FetchByCodeTest(unittest.TestCase):
+    def test_query_has_only_the_code(self) -> None:
+        # 住所待ちで保留した受注は、登録日時の範囲や伝票ステータスに関係なく受注コードで読み直す
+        query = parse_qs(urlparse(code_path("503-8007641-1234250")).query)
+        self.assertEqual(query["code"], ["503-8007641-1234250"])
+        self.assertNotIn("document_status", query)
+        self.assertNotIn("created_at_from", query)
+
+    def test_one_request_per_code_and_only_exact_matches(self) -> None:
+        data = {
+            "a": [order("a", "WaitingForShipment"), order("a-2")],
+            "b": [],
+        }
+        calls, sleeps = [], []
+
+        def api_get(store: dict, path: str) -> dict:
+            code = parse_qs(urlparse(path).query)["code"][0]
+            calls.append(code)
+            return {"total_count": len(data[code]), "data": data[code]}
+
+        got = fetch_orders_by_code({"expires_at": FAR * 2}, api_get, lambda s: None, ["a", "b"], now=FAR, sleep=sleeps.append)
+        self.assertEqual(list(got), ["a"])  # 見つからない受注は返さない
+        self.assertEqual(got["a"]["document_status"], "WaitingForShipment")
+        self.assertEqual(calls, ["a", "b"])
+        self.assertEqual(len(sleeps), 1)
+
+    def test_nothing_to_fetch(self) -> None:
+        self.assertEqual(fetch_orders_by_code({"expires_at": FAR * 2}, None, None, [], now=FAR), {})
 
 
 if __name__ == "__main__":

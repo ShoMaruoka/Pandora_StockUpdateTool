@@ -6,6 +6,9 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
     py -3 tools/logiless_mall_import.py                              2 回目から。前回の続きから今の 1 分前までを取る
     py -3 tools/logiless_mall_import.py --dry-run [--since ...]      取得して output/logiless_mall/preview/<日時> へ置くだけ。
                                                                      取り込まず、通知もせず、前回の続きの位置も進めない
+    py -3 tools/logiless_mall_import.py --retry 受注コード [受注コード ...]
+                                                                     取り損ねた受注を住所待ちの保留に足してから、ふだんの回を動かす。
+                                                                     受注コードで読み直し、住所があれば取り込む（基幹にあれば何もしない）
 
 取得範囲（2026-12-03 決定）: 前回うまくいった回の終わり＋1秒 〜 今の 1 分前（ロジレスへの登録日時 created_at）。
 日中は手で受注を作ったり、1 つの受注を 2 つに分けたりするので、同じ受注を何度も取り直さない。
@@ -16,6 +19,10 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
   その回は位置を進めていないので、残った CSV は取り込まずに archive/interrupted へ移し、今回の取り直しに任せる
 - 置いた受注は覚えておき、2 時間たっても基幹に受注が無ければ知らせる（SO9610 が作れなかった受注は二度と取らないため）
 - CSV にできなかった受注（配送方法が対応表に無いなど）も二度と取らないので、その都度知らせる
+- 住所待ちの受注（Amazon の仮注文。郵便番号が空）は CSV に入れずに保留し、毎回受注コードで読み直して、
+  住所が入った回で取り込む（2026-12-08 決定）。郵便番号が空だと TW230 に入らず、Console は正常終了のまま黙って捨てるため。
+  仮注文は早ければ 1〜2 時間、遅いと 1 週間ほどで解消するので、8 日たっても住所が入らなければ 1 回知らせる（保留は続ける）。
+  取消などで取り込めなくなった受注は保留から外して知らせる
 
 設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
     LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
@@ -65,6 +72,9 @@ EXCLUDE_PREFIXES = ("temp_", "backup_")
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 EXIT = {"ok": 0, "failed": 1}
 HOLD_UNTIL = time(8, 0)  # 休業明けの営業日は、この時刻より後の最初の回で、ためた取込結果をまとめて送る
+WAITING_NOTIFY_AFTER = timedelta(days=8)  # 住所待ちの保留がこれだけ続いたら知らせる（仮注文は遅いと 1 週間ほどで解消）
+# 住所待ちで保留した受注を読み直したとき、取り込んでよい伝票ステータス。住所が入ると出荷待ちへ進むことがある
+WAITING_IMPORTABLE = ("WaitingForPayment", "WaitingForAllocation", "WaitingForShipment")
 
 
 @dataclass
@@ -82,6 +92,10 @@ class RunResult:
     missing: list[str] = field(default_factory=list)  # 置いて 2 時間たっても基幹に受注が無い
     interrupted: list[str] = field(default_factory=list)  # 前の回が途中で止まって残った CSV
     sp_report: "SpReport | None" = None  # 取り込んだ回の SO9610 の結果（GUI の「成功ログ」「警告・エラー」と同じ）
+    waiting: int = 0  # 住所待ちで保留している受注の数（この回の後）
+    released: list[str] = field(default_factory=list)  # 保留していて、住所が入ったので今回 CSV に入れた受注
+    dropped: list[str] = field(default_factory=list)  # 保留していたが、取消などで保留から外した受注（理由つき）
+    overdue: list[str] = field(default_factory=list)  # 住所待ちのまま WAITING_NOTIFY_AFTER たった受注
     reason: str = ""
 
 
@@ -110,10 +124,12 @@ def run(
     state: dict,
     import_csv=None,
     archive_dir: Path | None = None,
+    fetch_held=None,
 ) -> RunResult:
-    """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path) は外から渡す（テストで差し替える）。
-    import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。"""
-    from logiless_order_csv import build_rows, encode_csv, write_atomic
+    """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path)・fetch_held(codes) は外から渡す（テストで差し替える）。
+    import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。
+    fetch_held(codes) は住所待ちで保留した受注を受注コードで読み直し、{受注コード: 受注} を返す（見つからない受注は入れない）。"""
+    from logiless_order_csv import DOCUMENT_STATUS_NAMES, build_rows, encode_csv, write_atomic
     from logiless_tw230 import split_new
 
     result = RunResult(since=since, until=until)
@@ -124,15 +140,34 @@ def run(
 
     orders = fetch_orders(since, until)
     result.fetched = len(orders)
+    waiting: dict = state.setdefault("waiting", {})
+    in_range = {order["code"] for order in orders}
+    held_codes = [code for code in waiting if code not in in_range]
+    held = fetch_held(held_codes) if (held_codes and fetch_held is not None) else {}
+    gone: dict[str, str] = {}  # 保留から外す受注と理由
+    candidates = list(orders)
+    for code in held_codes if fetch_held is not None else []:
+        order = held.get(code)
+        if order is None:
+            gone[code] = "ロジレスに見つかりません"
+        elif order.get("document_status") not in WAITING_IMPORTABLE:
+            status = order.get("document_status")
+            gone[code] = f"伝票ステータスが {DOCUMENT_STATUS_NAMES.get(str(status or ''), status)} になりました"
+        else:
+            candidates.append(order)
+
     placed: dict = state.setdefault("placed", {})
-    codes = [order["code"] for order in orders]
+    codes = [order["code"] for order in candidates]
     states = read_states(list(dict.fromkeys(codes + list(placed)))) if (codes or placed) else {}
-    new, exists, pending = split_new(orders, states)
+    new, exists, pending = split_new(candidates, states)
     result.new, result.exists = len(new), len(exists) + len(pending)
     for order in pending:  # 行はあるが受注になっていない（取込が途中で止まったなど）。次の SO9610 を待ち、できなければ知らせる
         placed.setdefault(order["code"], {"placed_at": now.strftime(TIME_FORMAT), "notified": False})
 
-    rows, result.skipped = build_rows(new)
+    # 郵便番号が空の受注（Amazon の仮注文）は TW230 に入らず、Console は黙って捨てる。住所が入るまで保留する
+    awaiting = [order for order in new if awaits_address(order)]
+    ready = [order for order in new if not awaits_address(order)]
+    rows, result.skipped = build_rows(ready)
     result.rows = len(rows)
     if rows:
         payload, result.replaced_chars = encode_csv(rows)
@@ -146,9 +181,59 @@ def run(
             result.csv_path = move_to(result.csv_path, archive_dir / "done")
         for code in dict.fromkeys(row["受注コード"] for row in rows):
             placed[code] = {"placed_at": now.strftime(TIME_FORMAT), "notified": False}
+
+    # 保留の出し入れは、取込がうまくいった後にする（失敗した回は保留をそのまま残す）
+    for order in awaiting:
+        waiting.setdefault(order["code"], {"since": now.strftime(TIME_FORMAT), "notified": False})
+    result.released = [order["code"] for order in ready if order["code"] in waiting]
+    for order in [*ready, *exists, *pending]:  # CSV に入れた（できなかった分は skipped で知らせる）か、基幹にある
+        waiting.pop(order["code"], None)
+    for code, reason in gone.items():
+        waiting.pop(code, None)
+        result.dropped.append(f"{code}: {reason}")
+    result.overdue = check_waiting(state, now)
+    result.waiting = len(waiting)
+
     result.missing = check_placed(state, states, now)
     state["last_until"] = until.strftime(TIME_FORMAT)
     return result
+
+
+def awaits_address(order: dict) -> bool:
+    """住所がまだ届いていない受注。Amazon の仮注文は、お届け先が「Amazon.co.jp 仮注文」で郵便番号が空。"""
+    return not str(order.get("recipient_post_code") or "").strip()
+
+
+def check_waiting(state: dict, now: datetime) -> list[str]:
+    """住所待ちのまま WAITING_NOTIFY_AFTER たった受注を 1 回だけ返す。保留は続ける（住所が入れば取り込む）。"""
+    overdue = []
+    for code, info in (state.get("waiting") or {}).items():
+        if not info.get("notified") and now - datetime.strptime(info["since"], TIME_FORMAT) >= WAITING_NOTIFY_AFTER:
+            overdue.append(code)
+            info["notified"] = True
+    return overdue
+
+
+def add_retry(state: dict, codes: list[str], now: datetime) -> None:
+    """--retry の受注を住所待ちの保留に足す。次の取込で受注コードで読み直し、住所があれば取り込む。"""
+    waiting: dict = state.setdefault("waiting", {})
+    for code in codes:
+        waiting.setdefault(code, {"since": now.strftime(TIME_FORMAT), "notified": False})
+
+
+def parse_retry(args: list[str]) -> list[str]:
+    """--retry の後ろの受注コード（次の -- で始まる引数まで）。"""
+    if "--retry" not in args:
+        return []
+    codes = []
+    for arg in args[args.index("--retry") + 1:]:
+        if arg.startswith("--"):
+            break
+        codes.append(arg.strip())
+    codes = [code for code in codes if code]
+    if not codes:
+        raise SystemExit("--retry の後ろに受注コードを書いてください（空白区切りで複数可）。")
+    return codes
 
 
 def move_to(path: Path, folder: Path) -> Path:
@@ -428,6 +513,8 @@ def base_orders_since(state: dict, since: datetime) -> datetime:
     oldest = since
     for info in (state.get("placed") or {}).values():
         oldest = min(oldest, datetime.strptime(info["placed_at"], TIME_FORMAT))
+    for info in (state.get("waiting") or {}).values():  # 住所待ちの受注も、手で作られていないか基幹を見る
+        oldest = min(oldest, datetime.strptime(info["since"], TIME_FORMAT))
     return (oldest - timedelta(days=1)).replace(hour=0, minute=0, second=0)
 
 
@@ -457,6 +544,15 @@ def build_notices(result: RunResult, state: dict, now: datetime) -> list[str]:
         notices.append(
             f"注残取込（ロジレス_mall）: CSV に入れてから {int(PLACED_CHECK_AFTER.total_seconds() // 3600)} 時間たっても、基幹に受注が無い受注があります。"
             "取込の失敗や商品の未登録を確認してください。自動では取り直しません。\n" + "\n".join(result.missing)
+        )
+    if result.overdue:
+        notices.append(
+            f"注残取込（ロジレス_mall）: 住所が入らない（仮注文の）まま {WAITING_NOTIFY_AFTER.days} 日たった受注があります。"
+            "ロジレスで状態を確認してください。保留は続け、住所が入れば取り込みます。\n" + "\n".join(result.overdue)
+        )
+    if result.dropped:
+        notices.append(
+            "注残取込（ロジレス_mall）: 住所待ちで保留していた受注を、保留から外しました。取り込んでいません。\n" + "\n".join(result.dropped)
         )
     if result.replaced_chars:
         notices.append(f"注残取込（ロジレス_mall）: CP932 に無い文字 {result.replaced_chars} 文字を ? にしました。{result.csv_path.name if result.csv_path else ''}")
@@ -547,8 +643,12 @@ def _main(args: list[str], log) -> int:
         state = load_state(state_path)
         loaded = True
         since, until = fetch_range(state, now, parse_since(args))
+        retry = parse_retry(args)
         if dry_run:
             state = json.loads(json.dumps(state))  # dry-run は書き戻さない
+        if retry:
+            add_retry(state, retry, now)
+            log.write(f"住所待ちの保留に足しました: {', '.join(retry)}")
         import_csv = None
         if dry_run:
             input_dir = OUTPUT_DIR / "preview" / f"{now:%Y%m%d_%H%M%S}"
@@ -559,7 +659,7 @@ def _main(args: list[str], log) -> int:
             prune_archive(ARCHIVE_DIR, now)
 
         from logiless_api import api_get, load_store, refresh_access_token
-        from logiless_orders import fetch_orders
+        from logiless_orders import fetch_orders, fetch_orders_by_code
         from logiless_tw230 import read_states
         from ship_source import connect
         from wholesale_stock import load_config, redact
@@ -582,6 +682,7 @@ def _main(args: list[str], log) -> int:
             state=state,
             import_csv=import_csv,
             archive_dir=ARCHIVE_DIR,
+            fetch_held=lambda codes: fetch_orders_by_code(store, api_get, refresh_access_token, codes),
         )
     except (Exception, SystemExit) as exc:
         result = RunResult(status="failed", reason=_public_reason(exc))
@@ -620,9 +721,11 @@ def _summary(result: RunResult) -> str:
     span = f"{result.since:{TIME_FORMAT}} 〜 {result.until:{TIME_FORMAT}}"
     placed = f"CSV {result.csv_path}（{result.rows} 行）" if result.csv_path else "新しい受注なし（CSV は置かない）"
     interrupted = f" 途中で止まった前の回の CSV を外しました: {', '.join(result.interrupted)}" if result.interrupted else ""
+    released = f" 住所が入ったので取り込む: {', '.join(result.released)}" if result.released else ""
     return (
         f"登録 {span} / 取得 {result.fetched} 件 / 新規 {result.new} 件 / 基幹にあり {result.exists} 件 / "
-        f"CSV にできない {len(result.skipped)} 件 / 2時間たっても基幹に無い {len(result.missing)} 件。{placed}{interrupted}"
+        f"CSV にできない {len(result.skipped)} 件 / 2時間たっても基幹に無い {len(result.missing)} 件 / "
+        f"住所待ちで保留 {result.waiting} 件。{placed}{released}{interrupted}"
     )
 
 

@@ -30,7 +30,14 @@ DELIVERY_METHODS = {
     "sagawa": "佐川急便 飛脚宅配便",
     "yamato_nekoposu": "ヤマト運輸 ネコポス",
 }
-DOCUMENT_STATUS_NAMES = {"WaitingForPayment": "入金待ち", "WaitingForAllocation": "引当待ち"}
+# 出荷待ち・キャンセルは、住所待ちで保留した受注を読み直したときに出る（ふだんの取得は入金待ち・引当待ちだけ）
+DOCUMENT_STATUS_NAMES = {
+    "WaitingForPayment": "入金待ち",
+    "WaitingForAllocation": "引当待ち",
+    "WaitingForShipment": "出荷待ち",
+    "Shipped": "出荷済み",
+    "Cancel": "キャンセル",
+}
 DELIVERY_STATUS_NAMES = {
     "WaitingForShipment": "出荷待ち",
     "Working": "出荷作業中",

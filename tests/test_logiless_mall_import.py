@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from logiless_mall_import import (  # noqa: E402
     RunResult,
+    add_retry,
     base_orders_since,
     CHATWORK_FILE,
     build_import_report,
@@ -22,12 +23,14 @@ from logiless_mall_import import (  # noqa: E402
     chatwork_config,
     check_console_config,
     check_placed,
+    check_waiting,
     console_importer,
     console_workdir,
     fetch_range,
     holding_reports,
     load_settings,
     mask_secrets,
+    parse_retry,
     parse_since,
     parse_sp_results,
     prune_archive,
@@ -79,8 +82,12 @@ class RunTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def go(self, orders, states, state=None, now=NOW, import_csv="ok"):
-        calls = {"imported": []}
+    def go(self, orders, states, state=None, now=NOW, import_csv="ok", held=None):
+        calls = {"imported": [], "held": []}
+
+        def fetch_held(codes):
+            calls["held"].append(list(codes))
+            return {code: order for code, order in (held or {}).items() if code in codes}
 
         def fetch(since, until):
             calls["range"] = (since, until)
@@ -99,7 +106,7 @@ class RunTest(unittest.TestCase):
         since, until = fetch_range(state, now, None if state.get("last_until") else datetime(2026, 12, 3, 12, 0))
         result = run(
             now=now, since=since, until=until, input_dir=self.folder, fetch_orders=fetch, read_states=read, state=state,
-            import_csv=None if import_csv is None else imported, archive_dir=self.archive,
+            import_csv=None if import_csv is None else imported, archive_dir=self.archive, fetch_held=fetch_held,
         )
         return result, state, calls
 
@@ -171,6 +178,117 @@ class RunTest(unittest.TestCase):
         self.assertIn("odd-1", result.skipped[0])
 
 
+def provisional(code: str, **overrides) -> dict:
+    """Amazon の仮注文。住所が届くまで、お届け先が「Amazon.co.jp 仮注文」で郵便番号が空になる。"""
+    fields = {"recipient_name1": "Amazon.co.jp 仮注文", "recipient_name2": "", "recipient_post_code": "", "recipient_address1": "Amazon.co.jp 仮注文"}
+    return sample_order(code=code, **{**fields, **overrides})
+
+
+class WaitingAddressTest(RunTest):
+    """住所待ち（仮注文）の受注は CSV に入れずに保留し、住所が入った回で取り込む（2026-12-08 決定）。"""
+
+    def test_provisional_order_is_held_not_placed(self) -> None:
+        result, state, calls = self.go([provisional("amz-1"), sample_order(code="new-1")], {})
+        text = calls["imported"][0]
+        self.assertIn("new-1", text)
+        self.assertNotIn("amz-1", text)  # 郵便番号が空だと TW230 に入らず、黙って落ちる
+        self.assertEqual(list(state["waiting"]), ["amz-1"])
+        self.assertEqual(state["waiting"]["amz-1"]["since"], "2026-12-03 12:15:00")
+        self.assertNotIn("amz-1", state["placed"])
+        self.assertEqual(result.waiting, 1)
+        self.assertEqual(state["last_until"], "2026-12-03 12:14:00")
+
+    def test_only_provisional_orders_place_no_csv(self) -> None:
+        result, state, calls = self.go([provisional("amz-1")], {})
+        self.assertIsNone(result.csv_path)
+        self.assertEqual(calls["imported"], [])
+        self.assertIn("amz-1", state["waiting"])
+
+    def test_held_order_is_imported_once_the_address_arrives(self) -> None:
+        _, state, _ = self.go([provisional("amz-1")], {})
+        later = NOW + timedelta(minutes=15)
+        result, state, calls = self.go([], {}, state=state, now=later, held={"amz-1": provisional("amz-1")})
+        self.assertEqual(calls["held"], [["amz-1"]])  # 範囲外でも受注コードで読み直す
+        self.assertIsNone(result.csv_path)
+        self.assertIn("amz-1", state["waiting"])
+        resolved = sample_order(code="amz-1", document_status="WaitingForShipment")  # 住所が入ると出荷待ちに進むことがある
+        result, state, calls = self.go([], {}, state=state, now=later + timedelta(minutes=15), held={"amz-1": resolved})
+        self.assertIn("amz-1", calls["imported"][0])
+        self.assertIn("出荷待ち", calls["imported"][0])
+        self.assertEqual(state["waiting"], {})
+        self.assertIn("amz-1", state["placed"])  # 取り込んだ後は、ふだんの受注と同じく 2 時間の見張りに入る
+        self.assertEqual(result.released, ["amz-1"])
+
+    def test_held_order_already_in_base_system_is_forgotten_quietly(self) -> None:
+        state = {"last_until": "2026-12-03 11:59:00", "waiting": {"amz-1": {"since": "2026-12-03 10:00:00", "notified": False}}}
+        result, state, calls = self.go([], {"amz-1": EXISTS}, state=state, held={"amz-1": sample_order(code="amz-1")})
+        self.assertEqual(calls["imported"], [])
+        self.assertEqual(state["waiting"], {})
+        self.assertEqual(result.dropped, [])
+
+    def test_cancelled_or_missing_held_orders_are_dropped_and_reported(self) -> None:
+        waiting = {code: {"since": "2026-12-03 10:00:00", "notified": False} for code in ("amz-1", "amz-2", "amz-3")}
+        state = {"last_until": "2026-12-03 11:59:00", "waiting": waiting}
+        held = {"amz-1": provisional("amz-1", document_status="Cancel"), "amz-3": provisional("amz-3", document_status="Shipped")}
+        result, state, calls = self.go([], {}, state=state, held=held)
+        self.assertEqual(state["waiting"], {})
+        self.assertEqual(calls["imported"], [])
+        self.assertEqual(len(result.dropped), 3)
+        self.assertTrue(any("amz-1" in line and "キャンセル" in line for line in result.dropped))
+        self.assertTrue(any("amz-2" in line and "見つかりません" in line for line in result.dropped))
+
+    def test_held_order_in_this_range_is_not_fetched_twice(self) -> None:
+        state = {"last_until": "2026-12-03 11:59:00", "waiting": {"amz-1": {"since": "2026-12-03 11:00:00", "notified": False}}}
+        _, state, calls = self.go([provisional("amz-1")], {}, state=state)
+        self.assertEqual(calls["held"], [])
+        self.assertEqual(state["waiting"]["amz-1"]["since"], "2026-12-03 11:00:00")  # 保留を始めた日時は変えない
+
+    def test_failed_import_keeps_held_orders(self) -> None:
+        state = {"last_until": "2026-12-03 11:59:00", "waiting": {"amz-1": {"since": "2026-12-03 10:00:00", "notified": False}}}
+        with self.assertRaises(SystemExit):
+            self.go([], {}, state=state, import_csv="fail", held={"amz-1": sample_order(code="amz-1")})
+        self.assertIn("amz-1", state["waiting"])
+
+    def test_works_without_held_fetcher(self) -> None:
+        state = {"last_until": "2026-12-03 11:59:00", "waiting": {"amz-1": {"since": "2026-12-03 10:00:00", "notified": False}}}
+        since, until = fetch_range(state, NOW, None)
+        result = run(now=NOW, since=since, until=until, input_dir=self.folder, fetch_orders=lambda s, u: [], read_states=lambda c: {}, state=state)
+        self.assertIn("amz-1", state["waiting"])
+        self.assertEqual(result.dropped, [])
+
+
+class WaitingCheckTest(unittest.TestCase):
+    def waiting(self, since: datetime, notified=False) -> dict:
+        return {"waiting": {"amz-1": {"since": since.strftime("%Y-%m-%d %H:%M:%S"), "notified": notified}}}
+
+    def test_reports_once_after_eight_days(self) -> None:
+        # 仮注文は早ければ 1〜2 時間、遅いと 1 週間ほどで解消する（担当者より）
+        state = self.waiting(NOW)
+        self.assertEqual(check_waiting(state, NOW + timedelta(days=7, hours=23)), [])
+        self.assertEqual(check_waiting(state, NOW + timedelta(days=8)), ["amz-1"])
+        self.assertEqual(check_waiting(state, NOW + timedelta(days=9)), [])
+        self.assertIn("amz-1", state["waiting"])  # 知らせた後も保留は続ける
+
+    def test_base_orders_since_covers_oldest_waiting(self) -> None:
+        state = self.waiting(datetime(2026, 11, 28, 9, 0))
+        self.assertEqual(base_orders_since(state, datetime(2026, 12, 3, 12, 0)), datetime(2026, 11, 27))
+
+
+class RetryTest(unittest.TestCase):
+    def test_parse_retry_takes_codes_until_next_option(self) -> None:
+        args = ["--retry", "249-0366958-8108672", "503-8007641-1234250", "--dry-run"]
+        self.assertEqual(parse_retry(args), ["249-0366958-8108672", "503-8007641-1234250"])
+        self.assertEqual(parse_retry(["--dry-run"]), [])
+        with self.assertRaises(SystemExit):
+            parse_retry(["--retry"])
+
+    def test_add_retry_holds_codes_and_keeps_existing(self) -> None:
+        state = {"waiting": {"a": {"since": "2026-12-01 00:00:00", "notified": True}}}
+        add_retry(state, ["a", "b"], NOW)
+        self.assertEqual(state["waiting"]["a"]["since"], "2026-12-01 00:00:00")
+        self.assertEqual(state["waiting"]["b"], {"since": "2026-12-03 12:15:00", "notified": False})
+
+
 class PlacedTest(unittest.TestCase):
     def placed(self, at: datetime, notified=False) -> dict:
         return {"placed": {"a": {"placed_at": at.strftime("%Y-%m-%d %H:%M:%S"), "notified": notified}}}
@@ -219,6 +337,13 @@ class NoticeTest(unittest.TestCase):
         notices = build_notices(RunResult(skipped=["x: 配送方法"], missing=["y"]), {}, NOW)
         self.assertEqual(len(notices), 2)
         self.assertIn("手で受注を作って", notices[0])
+
+    def test_overdue_and_dropped_waiting_orders_are_reported(self) -> None:
+        notices = build_notices(RunResult(overdue=["amz-1"], dropped=["amz-2: キャンセル"]), {}, NOW)
+        self.assertEqual(len(notices), 2)
+        self.assertIn("8 日", notices[0])
+        self.assertIn("amz-1", notices[0])
+        self.assertIn("amz-2", notices[1])
 
     def test_quiet_when_nothing_happens(self) -> None:
         self.assertEqual(build_notices(RunResult(), {}, NOW), [])
