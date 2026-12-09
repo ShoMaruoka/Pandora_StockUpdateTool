@@ -78,8 +78,11 @@ TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 EXIT = {"ok": 0, "failed": 1}
 HOLD_UNTIL = time(8, 0)  # 休業明けの営業日は、この時刻より後の最初の回で、ためた取込結果をまとめて送る
 WAITING_NOTIFY_AFTER = timedelta(days=8)  # 住所待ちの保留がこれだけ続いたら知らせる（仮注文は遅いと 1 週間ほどで解消）
-# 住所待ちで保留した受注を読み直したとき、取り込んでよい伝票ステータス。住所が入ると出荷待ちへ進むことがある
-WAITING_IMPORTABLE = ("WaitingForPayment", "WaitingForAllocation", "WaitingForShipment")
+# 住所待ちで保留した受注を読み直したとき、取り込んでよい伝票ステータス。ふだんの取得（logiless_orders.DOCUMENT_STATUSES）と同じ
+# 入金待ち・引当待ちだけ。出荷待ちは社外倉庫から出す受注で、販売管理では扱わない（2026-12-09 担当者。仮注文が住所の入った
+# 後に出荷待ちへ進み、基幹に入ってしまった: 503-4792137-3021453）
+WAITING_IMPORTABLE = ("WaitingForPayment", "WaitingForAllocation")
+EXTERNAL_WAREHOUSE_STATUS = "WaitingForShipment"
 
 
 @dataclass
@@ -162,6 +165,8 @@ def run(
         elif order.get("document_status") not in WAITING_IMPORTABLE:
             status = order.get("document_status")
             gone[code] = f"伝票ステータスが {DOCUMENT_STATUS_NAMES.get(str(status or ''), status)} になりました"
+            if status == EXTERNAL_WAREHOUSE_STATUS:
+                gone[code] += "（社外倉庫から出荷する受注なので、基幹には取り込みません）"
         else:
             candidates.append(order)
 

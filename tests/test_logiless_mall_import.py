@@ -222,10 +222,9 @@ class WaitingAddressTest(RunTest):
         self.assertEqual(calls["held"], [["amz-1"]])  # 範囲外でも受注コードで読み直す
         self.assertIsNone(result.csv_path)
         self.assertIn("amz-1", state["waiting"])
-        resolved = sample_order(code="amz-1", document_status="WaitingForShipment")  # 住所が入ると出荷待ちに進むことがある
+        resolved = sample_order(code="amz-1", document_status="WaitingForAllocation")
         result, state, calls = self.go([], {}, state=state, now=later + timedelta(minutes=15), held={"amz-1": resolved})
         self.assertIn("amz-1", calls["imported"][0])
-        self.assertIn("出荷待ち", calls["imported"][0])
         self.assertEqual(state["waiting"], {})
         self.assertIn("amz-1", state["placed"])  # 取り込んだ後は、ふだんの受注と同じく 2 時間の見張りに入る
         self.assertEqual(result.released, ["amz-1"])
@@ -247,6 +246,25 @@ class WaitingAddressTest(RunTest):
         self.assertEqual(len(result.dropped), 3)
         self.assertTrue(any("amz-1" in line and "キャンセル" in line for line in result.dropped))
         self.assertTrue(any("amz-2" in line and "見つかりません" in line for line in result.dropped))
+
+    def test_held_order_that_became_waiting_for_shipment_is_not_imported(self) -> None:
+        # 出荷待ちは社外倉庫から出す受注で、販売管理では扱わない（2026-12-09 503-4792137-3021453 が入ってしまった）。
+        # ふだんの取得（logiless_orders.DOCUMENT_STATUSES）と同じく、入金待ち・引当待ちだけを取り込む
+        state = {"last_until": "2026-12-03 11:59:00", "waiting": {"amz-1": {"since": "2026-12-03 10:00:00", "notified": False}}}
+        held = {"amz-1": sample_order(code="amz-1", document_status="WaitingForShipment")}
+        result, state, calls = self.go([], {}, state=state, held=held)
+        self.assertEqual(calls["imported"], [])
+        self.assertEqual(state["waiting"], {})
+        self.assertEqual(result.released, [])
+        self.assertEqual(len(result.dropped), 1)
+        self.assertIn("出荷待ち", result.dropped[0])
+        self.assertIn("社外倉庫", result.dropped[0])
+
+    def test_held_statuses_match_the_regular_fetch(self) -> None:
+        from logiless_mall_import import WAITING_IMPORTABLE
+        from logiless_orders import DOCUMENT_STATUSES
+
+        self.assertEqual(tuple(WAITING_IMPORTABLE), tuple(DOCUMENT_STATUSES))
 
     def test_held_order_in_this_range_is_not_fetched_twice(self) -> None:
         state = {"last_until": "2026-12-03 11:59:00", "waiting": {"amz-1": {"since": "2026-12-03 11:00:00", "notified": False}}}
