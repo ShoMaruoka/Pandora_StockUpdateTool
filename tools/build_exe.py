@@ -44,6 +44,8 @@ SHIP_HIDDEN = (
 )
 # 注残取込（ロジレス_mall）で、関数の中で読み込むモジュール。
 MALL_HIDDEN = (
+    "amazon_listings",
+    "amazon_ship_pattern",  # Amazon の配送パターンでメール便を決める
     "logiless_api",
     "logiless_orders",
     "logiless_order_csv",

@@ -268,6 +268,55 @@ class WaitingAddressTest(RunTest):
         self.assertEqual(result.dropped, [])
 
 
+class AmazonShipPatternTest(RunTest):
+    """Amazon の受注は、商品の配送パターンがすべてメール便ならネコポス（運送便CD=4）にする（2026-12-09 担当者の要望）。"""
+
+    def go_with(self, orders, ship_method):
+        since, until = fetch_range({}, NOW, datetime(2026, 12, 3, 12, 0))
+        state: dict = {}
+        result = run(
+            now=NOW, since=since, until=until, input_dir=self.folder, fetch_orders=lambda s, u: orders, read_states=lambda c: {},
+            state=state, ship_method=ship_method,
+        )
+        return result, state
+
+    def test_mail_pattern_becomes_nekopos_and_others_stay(self) -> None:
+        asked = []
+
+        def ship_method(code):
+            asked.append(code)
+            return ("yamato_nekoposu", ["倉庫（メール便）"]) if code == "503-0000000-0000001" else ("sagawa", ["移行された配送パターン（倉庫-宅配便）"])
+
+        orders = [
+            sample_order(code="503-0000000-0000001", delivery_method="sagawa"),  # ロジレスは Amazon をすべて佐川にする
+            sample_order(code="250-0000000-0000002", delivery_method="yamato_nekoposu"),
+            sample_order(code="210619-20261203-0000000001", delivery_method="sagawa"),  # 楽天は聞かない
+            provisional("249-0000000-0000003"),  # 住所待ちで保留する受注は、取り込む回まで聞かない
+        ]
+        result, _ = self.go_with(orders, ship_method)
+        self.assertEqual(asked, ["503-0000000-0000001", "250-0000000-0000002"])
+        text = result.csv_path.read_bytes().decode("cp932")
+        lines = {line.split(",")[0].strip('"'): line for line in text.splitlines()[1:]}
+        self.assertIn("ネコポス", lines["503-0000000-0000001"])
+        self.assertIn("佐川急便", lines["250-0000000-0000002"])  # 宅配便のパターンならロジレスの値より優先
+        self.assertIn("佐川急便", lines["210619-20261203-0000000001"])
+        self.assertEqual(result.mail, ["503-0000000-0000001"])
+        self.assertEqual(result.ship_failed, [])
+
+    def test_failure_falls_back_to_parcel_and_is_reported(self) -> None:
+        def ship_method(code):
+            raise SystemExit("Amazon がエラーを返しました (403): Access denied")
+
+        result, _ = self.go_with([sample_order(code="503-0000000-0000001", delivery_method="yamato_nekoposu")], ship_method)
+        text = result.csv_path.read_bytes().decode("cp932")
+        self.assertIn("佐川急便", text)
+        self.assertNotIn("ネコポス", text)
+        self.assertEqual(len(result.ship_failed), 1)
+        self.assertIn("503-0000000-0000001", result.ship_failed[0])
+        notices = build_notices(result, {}, NOW)
+        self.assertTrue(any("配送パターン" in notice and "503-0000000-0000001" in notice for notice in notices))
+
+
 class WaitingCheckTest(unittest.TestCase):
     def waiting(self, since: datetime, notified=False) -> dict:
         return {"waiting": {"amz-1": {"since": since.strftime("%Y-%m-%d %H:%M:%S"), "notified": notified}}}

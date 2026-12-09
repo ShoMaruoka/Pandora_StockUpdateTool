@@ -26,6 +26,8 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
 - 着日指定が無い受注は、CSV の お届け希望日 に着日を入れる（2026-12-08 担当者の要望。SO9610 はそれを希望納期にする）。
   営業日の 14:00 より前の注文はその日、14:00 以降（ちょうども含む）と休業日（土日・祝日・T007CM休業日）の注文は
   次の営業日に出荷するとして、着日はその翌日（土曜・祝日でもよい）。基準はモールの注文日時（logiless_order_csv.default_arrival_date）
+- Amazon の受注は、商品の配送パターン（セラーセントラル）の名前がすべて（メール便）ならネコポス、それ以外は佐川にする
+  （2026-12-09 担当者の要望。ロジレスは Amazon をすべて佐川にする）。読めなければ佐川にして知らせる（amazon_ship_pattern）
 
 設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
     LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
@@ -99,6 +101,8 @@ class RunResult:
     released: list[str] = field(default_factory=list)  # 保留していて、住所が入ったので今回 CSV に入れた受注
     dropped: list[str] = field(default_factory=list)  # 保留していたが、取消などで保留から外した受注（理由つき）
     overdue: list[str] = field(default_factory=list)  # 住所待ちのまま WAITING_NOTIFY_AFTER たった受注
+    mail: list[str] = field(default_factory=list)  # Amazon の配送パターンがメール便なので、ネコポスにした受注
+    ship_failed: list[str] = field(default_factory=list)  # Amazon の配送パターンを読めず、佐川にした受注（理由つき）
     reason: str = ""
 
 
@@ -129,6 +133,7 @@ def run(
     archive_dir: Path | None = None,
     fetch_held=None,
     closed_day=None,
+    ship_method=None,
 ) -> RunResult:
     """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path)・fetch_held(codes) は外から渡す（テストで差し替える）。
     import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。
@@ -171,6 +176,8 @@ def run(
     # 郵便番号が空の受注（Amazon の仮注文）は TW230 に入らず、Console は黙って捨てる。住所が入るまで保留する
     awaiting = [order for order in new if awaits_address(order)]
     ready = [order for order in new if not awaits_address(order)]
+    if ship_method is not None:  # Amazon の受注は、商品の配送パターンで配送方法を決める（2026-12-09）
+        ready = [apply_ship_pattern(order, ship_method, result) for order in ready]
     rows, result.skipped = build_rows(ready, closed_day, now)  # 着日指定が無い受注に着日を入れる
     result.rows = len(rows)
     if rows:
@@ -201,6 +208,24 @@ def run(
     result.missing = check_placed(state, states, now)
     state["last_until"] = until.strftime(TIME_FORMAT)
     return result
+
+
+def apply_ship_pattern(order: dict, ship_method, result: RunResult) -> dict:
+    """Amazon の受注の配送方法を、商品の配送パターンから決めた値に置き換える。読めなければ佐川（宅配便）にして知らせる。
+    ship_method(注文番号) は (配送方法, 商品ごとの配送パターン名) を返す（amazon_ship_pattern.ShipPatterns.method_for）。"""
+    from amazon_ship_pattern import MAIL_METHOD, PARCEL_METHOD, is_amazon
+
+    code = order["code"]
+    if not is_amazon(code):
+        return order
+    try:
+        method, _ = ship_method(code)
+    except (Exception, SystemExit) as exc:
+        method = PARCEL_METHOD
+        result.ship_failed.append(f"{code}: {_public_reason(exc)[:200]}")
+    if method == MAIL_METHOD:
+        result.mail.append(code)
+    return {**order, "delivery_method": method}
 
 
 def awaits_address(order: dict) -> bool:
@@ -562,6 +587,11 @@ def build_notices(result: RunResult, state: dict, now: datetime) -> list[str]:
         notices.append(
             "注残取込（ロジレス_mall）: 住所待ちで保留していた受注を、保留から外しました。取り込んでいません。\n" + "\n".join(result.dropped)
         )
+    if result.ship_failed:
+        notices.append(
+            "注残取込（ロジレス_mall）: Amazon の商品の配送パターン（メール便／宅配便）を読めなかったので、宅配便（佐川）で取り込みました。"
+            "メール便の商品なら、基幹で運送便をネコポスに直してください。\n" + "\n".join(result.ship_failed)
+        )
     if result.replaced_chars:
         notices.append(f"注残取込（ロジレス_mall）: CP932 に無い文字 {result.replaced_chars} 文字を ? にしました。{result.csv_path.name if result.csv_path else ''}")
     return notices
@@ -692,6 +722,7 @@ def _main(args: list[str], log) -> int:
             archive_dir=ARCHIVE_DIR,
             fetch_held=lambda codes: fetch_orders_by_code(store, api_get, refresh_access_token, codes),
             closed_day=report_closed_checker(cursor, log),
+            ship_method=amazon_ship_method(),
         )
     except (Exception, SystemExit) as exc:
         result = RunResult(status="failed", reason=_public_reason(exc))
@@ -724,6 +755,21 @@ def _main(args: list[str], log) -> int:
     return EXIT["failed"] if result.status == "failed" else EXIT["ok"]
 
 
+def amazon_ship_method():
+    """Amazon の配送パターンを読む関数。Amazon の受注が来たときに初めて認証する（来ない回は Amazon に接続しない）。"""
+    patterns = None
+
+    def method_for(order_id: str):
+        nonlocal patterns
+        if patterns is None:
+            from amazon_ship_pattern import make_patterns
+
+            patterns = make_patterns()
+        return patterns.method_for(order_id)
+
+    return method_for
+
+
 def _summary(result: RunResult) -> str:
     if result.status == "failed":
         return f"失敗: {result.reason}"
@@ -734,7 +780,8 @@ def _summary(result: RunResult) -> str:
     return (
         f"登録 {span} / 取得 {result.fetched} 件 / 新規 {result.new} 件 / 基幹にあり {result.exists} 件 / "
         f"CSV にできない {len(result.skipped)} 件 / 2時間たっても基幹に無い {len(result.missing)} 件 / "
-        f"住所待ちで保留 {result.waiting} 件。{placed}{released}{interrupted}"
+        f"住所待ちで保留 {result.waiting} 件 / Amazon メール便（ネコポス） {len(result.mail)} 件 / "
+        f"Amazon 配送パターン読めず {len(result.ship_failed)} 件。{placed}{released}{interrupted}"
     )
 
 
