@@ -70,6 +70,29 @@ class TargetsTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
+    def test_wholesale_alert_exe(self) -> None:
+        import importlib.util
+
+        command = build_exe.pyinstaller_command("wholesale_alert")
+        self.assertTrue(command[-1].endswith("wholesale_alert.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        for module in ("alert_stock", "amazon_sales", "amazon_listings", "amazon_report", "business_day", "notify_chatwork", "wholesale_stock", "pyodbc"):
+            self.assertIn(module, hidden)
+        for name in build_exe.ALERT_HIDDEN:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
+    def test_logiless_token_check_exe(self) -> None:
+        import importlib.util
+
+        command = build_exe.pyinstaller_command("logiless_token_check")
+        self.assertTrue(command[-1].endswith("logiless_token_check.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        self.assertIn("notify_chatwork", hidden)  # main の中で読み込む
+        for name in build_exe.TOKEN_HIDDEN:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
     def test_unknown_name_is_refused(self) -> None:
         self.assertEqual(build_exe.main(["unknown_tool"]), 1)
 
