@@ -82,6 +82,11 @@ class TargetsTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
+    def test_morning_exe_has_cart_and_sales(self) -> None:  # 関数の中で読み込むので、指定が無いと exe で必ず失敗する
+        for name in ("cart_judge", "cart_cost", "cart_profit", "cart_rules", "cart_store", "sales_summary"):
+            with self.subTest(name=name):
+                self.assertIn(name, build_exe.ALERT_HIDDEN)
+
     def test_cart_watch_exe(self) -> None:
         import importlib.util
 

@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>パンドラ｜Amazon 在庫・発注／カート利益管理</title>
+<style>
+:root{color-scheme:light;font-family:"Yu Gothic UI","Meiryo",system-ui,sans-serif;color:#172b3a;background:#f3f6f8;font-size:14px;--navy:#183f56;--line:#d9e2e7;--muted:#536a78;--teal:#077a73}
+*{box-sizing:border-box}body{margin:0}main{max-width:1440px;margin:auto;padding:26px 24px 40px}header{display:flex;align-items:center;gap:12px;margin-bottom:20px}header .mark{width:44px;height:44px;border-radius:13px;background:var(--navy);color:white;display:grid;place-items:center;font-weight:bold;letter-spacing:.03em;font-size:17px}h1{font-size:24px;margin:0;color:var(--navy);line-height:1.35}h2{font-size:16px;margin:0 0 12px}p{margin:5px 0;line-height:1.6}.sub,.muted{color:var(--muted);font-size:12px}.panel{background:white;border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px;box-shadow:0 2px 7px #16354a07}
+.inputs{display:grid;grid-template-columns:1fr 1fr;gap:12px}.file{display:block;border:1px dashed #9eb9c5;border-radius:10px;padding:14px;background:#f9fbfc;min-width:0}.file strong{display:block;margin-bottom:7px}.file input{width:100%;font:inherit;font-size:12px;color:#405767}.file input::file-selector-button{border:0;background:#dfeef3;color:#183f56;border-radius:6px;padding:8px;margin-right:8px;font-weight:600;cursor:pointer}.controls{display:flex;align-items:end;flex-wrap:wrap;gap:12px;margin-top:18px}.controls label{display:grid;gap:6px;font-weight:600;color:#415969}.controls input{background:white;border:1px solid #b9cdd5;border-radius:7px;padding:9px 10px;font:inherit;color:#172b3a;min-width:0}button{font:inherit;font-weight:bold;border:0;border-radius:8px;padding:10px 16px;cursor:pointer;background:var(--teal);color:white}button.secondary{background:#eef4f6;color:var(--navy);border:1px solid #cbdce4}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible{outline:3px solid #7bc5bc;outline-offset:2px}.rules{font-size:12px;display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 0}.pill{padding:5px 9px;border-radius:6px;background:#eef3f6;color:#355466}.msg{white-space:pre-wrap;padding:10px 12px;border-radius:8px;background:#eef5f6;margin-top:12px;color:#2f5664}.err{background:#fff0ee;color:#9e252a}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}.metric{border-radius:12px;border:1px solid var(--line);padding:14px;background:white}.metric span{color:var(--muted);font-size:12px;display:block}.metric strong{display:block;font-size:29px;font-weight:750;margin-top:4px;color:var(--navy);font-variant-numeric:tabular-nums}.metric.red strong{color:#b62338}.metric.orange strong{color:#b96a12}.toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 12px}.actions{display:flex;gap:8px;flex-wrap:wrap}.scroll{overflow-x:auto;max-width:100%}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:12px;white-space:nowrap}th{text-align:left;background:#eaf0f4;color:#315065;padding:9px 8px;border-bottom:2px solid #c7d8e0;position:sticky;top:0}td{padding:8px;border-bottom:1px solid #e6ecef;vertical-align:middle}tbody tr:nth-child(even){background:#f7fafb}td.num,th.num{text-align:right}td.name{white-space:normal;min-width:180px;max-width:290px}td.name small{display:block;color:var(--muted);margin-top:3px}.tag{display:inline-block;border-radius:5px;font-weight:700;padding:4px 7px}.tag.zero{color:#a51d30;background:#ffe8eb}.tag.urgent{color:#9b4e10;background:#fff0d9}.target{font-weight:700;background:#edf8f6!important}.details{margin-top:14px;font-size:12px;color:var(--muted)}details summary{cursor:pointer;font-weight:600;color:#36586b}.note{padding:10px 12px;background:#fff7e7;border-left:3px solid #db9a34;font-size:12px;margin-top:12px;line-height:1.6}footer{font-size:12px;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:700px){main{padding:16px 10px}.inputs{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.panel{padding:12px}h1{font-size:19px}.controls label{flex:1;min-width:120px}.controls button{width:100%}}
+
+/* Fast order-desk review */
+#result .panel{padding:16px 18px 20px}.metrics{gap:10px}.metric{border-top:4px solid #36596c}.metric.red{background:#fff5f5;border-top-color:#c02b43}.metric.orange{background:#fff8ec;border-top-color:#d88722}.metric strong{font-size:31px}
+#result .toolbar h2{font-size:19px;color:var(--navy)}.review-hint{display:flex;gap:12px;align-items:center;flex-wrap:wrap;background:#eef6f4;border:1px solid #c8e2d9;color:#214d42;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}.review-hint strong{font-size:14px}
+#result table{white-space:normal;font-size:13px}#result th{padding:11px 9px;white-space:nowrap;background:#254b60;color:white;border-bottom:0;font-size:12px}#result td{padding:10px 9px;line-height:1.35}#result td.name{min-width:160px;max-width:350px;font-weight:600;color:#234355}#result td.name small{font-size:11px;font-weight:400}
+#result tr.zero-row{background:#fff5f6}#result tr.urgent-row:nth-child(even){background:#f8fafb}#result td:first-child{border-left:4px solid #d99129}#result tr.zero-row td:first-child{border-left-color:#c42e44}
+#result .order-head{background:#0b766f;min-width:98px;text-align:center}#result .order-cell{background:#e3f5ef!important;color:#08674f;text-align:center;white-space:nowrap;border-left:1px solid #c3e6d5;border-right:1px solid #c3e6d5}#result .order-cell strong{font-size:23px;line-height:1;display:block;margin-bottom:3px;font-weight:800}#result .order-cell small{font-size:10px;font-weight:600}#result .order-cell.no-stock{background:#ffe5e9!important;color:#a42339;border-color:#f3c5cb}#result .short-cell{font-weight:750;color:#ad2c39}#result .coverage-low{color:#a45a17;font-weight:750}#result .code{font-size:12px;color:#476372;white-space:nowrap}#result .reason{font-size:11px;max-width:135px;min-width:105px;color:#6a4e31}#result td.num{white-space:nowrap}
+#result:not(.show-detail) .extra{display:none}#result .extra{background-color:#f2f6f8;color:#3e5664}#result th.extra{background:#416273;color:white}.tag{padding:5px 9px;white-space:nowrap}.tag.zero{background:#b9253c;color:white}.tag.urgent{background:#ffecae;color:#814600}
+.print-only{display:none}@media(max-width:700px){#result .panel{padding:12px}#result table{min-width:720px}.review-hint{font-size:12px}.metric strong{font-size:25px}}
+@media print{body,main{background:white!important;padding:0!important;color:black}header{margin-bottom:10px}main>section:not(#result),footer,.actions,.details,.note{display:none!important}#result .panel{box-shadow:none;border:0;padding:0}#result .scroll{overflow:visible}#result table{font-size:10px;min-width:0}#result th,#result td{padding:5px 4px;white-space:normal}.metrics{grid-template-columns:repeat(4,1fr);gap:6px}.metric{padding:6px}.metric strong{font-size:20px}#result .order-cell strong{font-size:17px}#result tr{break-inside:avoid}#result th{position:static}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+
+.metrics{grid-template-columns:repeat(5,minmax(0,1fr))}
+#result .warehouse-head{background:#365d73;text-align:center;min-width:68px}#result .warehouse-head small{font-size:10px;font-weight:400}#result .warehouse-cell{font-weight:750;text-align:center;min-width:68px}#result .warehouse-cell strong{font-size:20px;display:block;line-height:1.1}#result .warehouse-cell small{font-size:10px;display:block;margin-top:3px;font-weight:400}#result .warehouse-cell.wh-zero{background:#ffe5e9;color:#a42339}#result .warehouse-cell.wh-low{background:#fff0ca;color:#955c0b}#result .warehouse-cell.wh-na{color:#87949a;font-weight:400}#result .route-cell{min-width:130px;max-width:170px;font-size:12px;line-height:1.5}#result .route-cell .route-zero{display:block;color:#a42339;font-weight:700}#result .route-cell .route-low{display:block;color:#955c0b;font-weight:700}#result .order-cell.ref-only{background:#f0f3f5!important;color:#50646e}#result .tag.regional{background:#fce9c3;color:#80510c}
+@media(max-width:700px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}#result table{min-width:1040px}}
+@media print{.metrics{grid-template-columns:repeat(5,minmax(0,1fr))}#result .warehouse-cell strong{font-size:13px}#result .warehouse-cell small{font-size:8px}#result .route-cell{min-width:0;font-size:9px}#result .warehouse-head{min-width:0}}
+.warehouse-filter{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin:4px 0 12px}.warehouse-filter label{font-size:12px;color:#456174;font-weight:700}.warehouse-filter select{font:inherit;border:1px solid #b9cdd5;border-radius:7px;padding:8px 12px;background:white;color:#254354}.warehouse-filter span{font-weight:700}@media print{.warehouse-filter{display:none}}
+/* サーバー版で足したもの */
+.banner{padding:12px 14px;border-radius:10px;background:#fff0ee;color:#9e252a;border:1px solid #f1c2c0;font-weight:700;margin-bottom:14px;white-space:pre-wrap}
+.meta{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;font-size:13px;color:#36586b}.meta strong{color:var(--navy)}.meta select{font:inherit;border:1px solid #b9cdd5;border-radius:7px;padding:6px 10px;background:white}
+.metrics.order{grid-template-columns:repeat(3,minmax(0,1fr))}.metric.teal{background:#effaf7;border-top-color:#0b766f}.metric.teal strong{color:#08674f}.metric.gray{background:#f4f6f7;border-top-color:#8a9aa3}.metric.gray strong{color:#5c6d76}
+#result tr.awaiting-row{background:#eef1f3!important;color:#6b7a82}#result tr.awaiting-row td:first-child{border-left-color:#9aa8b0}#result tr.awaiting-row td.name{color:#5d6d76}
+#result .order-status{display:inline-block;border-radius:5px;font-weight:700;padding:4px 8px;white-space:nowrap;font-size:12px}
+.os-need{background:#0b766f;color:white}.os-add{background:#d7f0ea;color:#07584a}.os-late{background:#b9253c;color:white}.os-check{background:#fff0ca;color:#814600}.os-wait{background:#dde3e7;color:#43535c}.os-within{background:#eef3f6;color:#536a78}
+#result .order-note{display:block;color:#a42339;font-size:11px;margin-top:3px;white-space:normal;max-width:140px}
+#result .backlog-head{background:#5b6f7b}
+/* 第2次開発: 左メニュー・ダッシュボード・カート喪失（参考画像 docs/Amazon在庫・カート利益判定_UIイメージ_v2.png） */
+.app{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh}
+.side{background:#142b43;color:#e8eef3;padding:26px 12px 18px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.side .brand{padding:0 12px 22px}.side .brand strong{display:block;font-size:22px;letter-spacing:.02em}.side .brand span{font-size:12px;color:#a9bccb}
+.side a{display:block;color:#d6e1ea;text-decoration:none;padding:11px 14px;border-radius:8px;font-size:14px}.side a:hover{background:#1f3a57}.side a[aria-current="page"]{background:#2b537a;color:white;font-weight:700}
+.side a:focus-visible{outline:3px solid #7bc5bc;outline-offset:1px}.side .foot{margin-top:auto;padding:0 12px;font-size:11px;color:#8ea4b6}
+main{max-width:1600px;margin:0}
+.topbar{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.card{background:white;border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:2px}.card span{font-size:13px;font-weight:700;color:#36586b}.card strong{font-size:32px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.2}.card small{align-self:flex-end;color:var(--muted);font-size:11px}
+.card.red strong{color:#b62338}.card.orange strong{color:#a8610f}.card.cart strong{color:#b62338}
+.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin:6px 0 8px}.section-head h2{font-size:19px;color:var(--navy);margin:0}.section-head span{font-size:12px;color:var(--muted)}
+.mini table{font-size:13px}.mini th{background:#eaf0f4;color:#315065}.mini td.st-zero{color:#b62338;font-weight:700}.mini td.st-urgent{color:#a8610f;font-weight:700}.mini a{color:#1f5a85;font-weight:700}
+.cart-controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}.cart-controls label{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;color:#36586b}.cart-controls input,.cart-controls select{font:inherit;border:1px solid #b9cdd5;border-radius:7px;padding:7px 10px;background:white;color:#172b3a}.cart-controls input[type=number]{width:96px;text-align:right}.cart-controls input[type=search]{min-width:220px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{border-radius:7px;padding:6px 10px;font-size:12px;font-weight:700}
+.j-ok{background:#dff3e7;color:#17663b}.j-skip{background:#fde4e6;color:#a42339}.j-loss{background:#fde4e6;color:#a42339}.j-stock{background:#ffecd2;color:#8a4b06}.j-na{background:#e7ebee;color:#55656e}
+.cart-status{margin-left:auto;font-size:12px;color:var(--muted)}.cart-msg{margin-top:10px}
+#cartTable td.num,#cartTable th.num,#salesTable td.num,#salesTable th.num{text-align:right}#salesTable small{display:block;color:var(--muted);font-size:11px}#salesTable td.name{min-width:200px;max-width:420px}#cartTable td{white-space:nowrap}#cartTable td.name{white-space:normal;min-width:170px;max-width:300px}#cartTable td.name small{display:block;color:var(--muted)}#cartTable td.name .nm{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}#cartTable td.name .sku{font-weight:700;color:#234355;margin-right:6px}
+#cartTable .judge{display:inline-block;border-radius:6px;padding:4px 10px;font-weight:700;font-size:12px}
+#cartTable .neg{color:#b62338;font-weight:700}#cartTable .pos{color:#17663b;font-weight:700}#cartTable .strong{font-weight:800}#cartTable .zero-stock{color:#b62338;font-weight:700}
+#cartTable small.sub{display:block;color:var(--muted);font-size:11px;font-weight:400}
+#cartTable button.link{background:none;color:#1f5a85;padding:2px 4px;font-weight:700}
+#cartTable tr.detail-row td{background:#f8fafb;white-space:normal}
+.detail-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px 18px;font-size:12px;margin:4px 0}.detail-grid div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px dotted #d5dfe5;padding:3px 0}.detail-grid dt{color:var(--muted)}.detail-grid dd{margin:0;font-weight:600;text-align:right}
+.legend{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.7}.legend strong{color:#36586b}
+.info-table td,.info-table th{white-space:normal}.info-table th{width:220px}
+@media(max-width:900px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;padding:10px}.side .brand,.side .foot{display:none}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media print{.side{display:none}.app{display:block}}
+</style>
+</head>
+<body>
+<div class="app">
+<nav class="side" aria-label="表示の切り替え">
+<div class="brand"><strong>PANDORA</strong><span>在庫・販売管理</span></div>
+<a href="#dashboard" data-nav="dashboard">ダッシュボード</a>
+<a href="#orders" data-nav="orders">発注・在庫チェック</a>
+<a href="#cart" data-nav="cart">カート喪失・利益</a>
+<a href="#history" data-nav="history">販売実績・履歴</a>
+<a href="#data" data-nav="data">データ・設定</a>
+<div class="foot">閲覧専用。価格変更・発注は行いません。</div>
+</nav>
+<main>
+<header class="topbar"><div style="display:flex;align-items:center;gap:12px"><div class="mark" aria-hidden="true">P</div><div><h1>Amazon 在庫・発注／カート利益管理</h1><p class="sub">パンドラ　Amazon販売実績 × 卸会社の共有在庫 ／ カート喪失・利益最終ジャッジ（毎営業日の朝に自動で算出）</p></div></div><p class="sub" id="updated">更新 —</p></header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<section class="panel">
+<div class="meta">
+<span>在庫取得日 <strong id="metaStock">—</strong></span>
+<span>集計期間 <strong id="metaPeriod">—</strong></span>
+<span>最終算出 <strong id="metaRun">—</strong></span>
+<span>条件 <strong id="metaParams">—</strong></span>
+<label>表示する日 <select id="dateSelect" aria-label="表示する在庫取得日"></select></label>
+</div>
+<p id="loadMsg" class="msg" role="status" aria-live="polite">読み込んでいます…</p>
+</section>
+<section id="dashTop" data-views="dashboard" hidden>
+<div class="cards">
+<div class="card red"><span>全体欠品</span><strong id="dashZero">—</strong><small>発注・在庫チェック</small></div>
+<div class="card orange"><span>全体緊急</span><strong id="dashUrgent">—</strong><small>発注・在庫チェック</small></div>
+<div class="card orange"><span>倉庫別のみ緊急</span><strong id="dashRegional">—</strong><small>発注・在庫チェック</small></div>
+<div class="card cart"><span>未対応カート喪失</span><strong id="dashCart">—</strong><small id="dashCartSub">新規 — ／ 継続 —</small></div>
+</div>
+<div class="section-head"><h2>発注・補充チェック</h2><span id="dashOrderNote"></span></div>
+<div class="panel mini"><div class="scroll"><table><thead><tr><th>判定</th><th>発注状況</th><th>WebCD／商品名</th><th class="num">横浜在庫</th><th class="num">大阪在庫</th><th class="num">西在庫</th><th class="num">全体確保上限</th><th class="num">不足数</th><th>確認先</th><th>理由</th></tr></thead><tbody id="dashOrders"></tbody></table></div>
+<p class="muted"><a href="#orders">発注・在庫チェックの全件を開く</a></p></div>
+</section>
+<section id="result" data-views="orders" hidden>
+<div class="metrics order">
+<div class="metric teal"><span>要発注・追加発注</span><strong id="orderNeeded">—</strong></div>
+<div class="metric red"><span>納期超過</span><strong id="overdue">—</strong></div>
+<div class="metric gray"><span>入荷待ち（全件で表示）</span><strong id="awaiting">—</strong></div>
+</div>
+<div class="metrics">
+<div class="metric red"><span>欠品</span><strong id="zeros">—</strong></div>
+<div class="metric orange"><span>緊急（販売・卸減少）</span><strong id="urgentCount">—</strong></div>
+<div class="metric orange"><span>倉庫別のみ緊急</span><strong id="regionalCount">—</strong></div>
+<div class="metric"><span>抽出対象 合計</span><strong id="total">—</strong></div>
+<div class="metric"><span>未照合SKU</span><strong id="unmatchedCount">—</strong></div>
+</div>
+<div class="panel">
+<div class="toolbar"><div><h2>発注候補リスト</h2><p id="summary" class="muted"></p></div><div class="actions"><button id="downloadSimple">発注用 CSV</button><button id="download" class="secondary">詳細 CSV</button><button id="toggleDetail" class="secondary" aria-expanded="false">詳細列を表示</button><button id="print" class="secondary">印刷</button><button id="downloadUnknown" class="secondary">未照合・要確認 CSV</button></div></div>
+<p id="periodWarning" class="note" hidden></p>
+<div class="review-hint"><strong>発注時は緑の「発注目安」と「発注状況」を確認</strong><span>倉庫別の赤：欠品（入荷確認）</span><span>黄：在庫僅少（発注・確保確認）</span><span>入荷待ち（灰色）：発注残で目標日数分をまかなえる</span><span>※自社在庫・発注ロットを確認してから発注</span></div>
+<div class="warehouse-filter"><label for="warehouseFilter">表示・CSV出力対象</label><select id="warehouseFilter"><option value="action" selected>要対応（要発注・追加発注・納期超過・要確認）</option><option value="all">全件（入荷待ち・在庫内を含む）</option><option value="overall">全体欠品・緊急</option><option value="regional">倉庫別のみ緊急</option><option value="yoko">横浜 要確認</option><option value="osaka">大阪 要確認</option></select><span id="filterCount" class="muted"></span></div>
+<div class="scroll"><table><thead><tr><th>判定</th><th>発注状況</th><th>WEBコード</th><th>商品名・規格</th><th class="order-head">発注目安<br><small>全体確保上限</small></th><th>発注・補充確認先</th><th class="num warehouse-head">横浜<br><small>G</small></th><th class="num warehouse-head">大阪<br><small>八尾・八尾2*</small></th><th class="num warehouse-head">西*<br><small>J</small></th><th class="num">卸在庫計</th><th class="num" id="targetHeader">7日分必要数</th><th class="num">不足数</th><th class="num backlog-head">発注残</th><th class="backlog-head">最早希望納期</th><th class="num backlog-head">発注後不足数</th><th class="num">販売実数</th><th class="num">在庫日数</th><th>確認理由</th><th class="num extra">八尾</th><th class="num extra">八尾2</th><th class="num extra">直近3日 日販</th><th class="num extra">前回在庫差</th><th class="num extra">卸純減/日</th><th class="num extra">発注残 横浜</th><th class="num extra">発注残 大阪</th></tr></thead><tbody id="body"></tbody></table></div>
+<div class="note"><strong>倉庫別判断：</strong> 地域別販売実績がないため、横浜・大阪へ想定販売比率を配分しています。在庫0は入荷確認、各倉庫の想定在庫日数が5日未満は発注・確保確認。全体の在庫が十分でも抽出します。大阪は通常は八尾(H)、スワレル・アルミワイヤーカートは八尾(H)＋八尾2(I)です。西(J)は対象2品目のみ別表示・合計に加算し、東西の需要配分からは除外しています。地域別確認は発注先の指定や数量を保証するものではありません。<br><strong>発注状況：</strong> 発注残は販売管理の発注残（発注残数－発注残引当数）、最早希望納期は未入荷の発注明細のいちばん早い希望納期です。発注後不足数＝目標必要数－（卸在庫＋発注残）（最低0）。0 なら入荷待ち、1 以上なら追加発注、希望納期を過ぎた発注残があれば納期超過です。入荷待ちでも、入荷するまで Amazon で欠品・在庫僅少になることは変わりません。<br><strong>発注前に確認：</strong>「確保可能上限」は現在の対象倉庫在庫と目標必要数の小さい方です。卸在庫は共有在庫のため、確保を保証するものではありません。在庫減少ペースは入荷・調整等も含む純減で、将来を保証するものではありません。セット販売は SKU の xN を換算し、正確なセット構成が不明なSKUは未照合へ分けます。</div>
+<details class="details"><summary>計算式・対象データの詳細</summary><p>日販＝販売数量（卸単位）÷ 集計日数。推定在庫日数＝対象卸在庫÷日販。目標必要数＝日販×目標日数（切り上げ）。不足数＝目標必要数－対象卸在庫（最低0）。販売実績がない商品は抽出しません。キャンセルされた注文は除外します。</p><p>※未照合・在庫要確認は発注リストに含めず、別CSVで確認します。直近3日の日販は抽出済み商品の販売急増の目安です。過去7日以内で直近3回の在庫が連続して減少し、平均純減ペースで5日未満と推定される販売実績商品も緊急に追加します。</p></details>
+</div>
+</section>
+<section id="cartSection" data-views="dashboard cart" hidden>
+<div class="section-head"><h2>カート喪失・利益最終ジャッジ</h2><span>価格変更は手動で行う ／ 利益の合格はカートを取り戻せることを保証しない</span></div>
+<div id="cartBanner" class="banner" role="alert" hidden></div>
+<div class="panel">
+<div class="cart-controls">
+<label>最低利益率 <input id="cartRate" type="number" min="0" max="99.99" step="0.01" inputmode="decimal" aria-describedby="cartSettingHelp"> %</label>
+<label>最低利益額 <input id="cartAmount" type="number" min="0" step="1" inputmode="numeric" aria-describedby="cartSettingHelp"> 円</label>
+<button id="cartRecalc">再計算</button>
+<button id="cartReset" class="secondary">設定値に戻す</button>
+<div class="chips" id="cartChips" aria-live="polite"></div>
+</div>
+<p id="cartSettingHelp" class="muted">画面での再計算は試算だけです（保存されません）。正式な設定は管理者が settings.json で変え、次の朝から効きます。</p>
+<div class="cart-controls" style="margin-top:8px">
+<label>表示 <select id="cartFilter"><option value="open" selected>未対応（喪失中すべて）</option><option value="new">新規のみ</option><option value="ok">変更可</option><option value="skip">見送り・赤字</option><option value="na">判定不可</option><option value="stock">補充優先</option></select></label>
+<label>検索 <input id="cartSearch" type="search" placeholder="SKU・WebCD・ASIN・商品名"></label>
+<button id="cartCsv" class="secondary">カート喪失 CSV</button>
+<span class="cart-status" id="cartStatus"></span>
+</div>
+<p id="cartMsg" class="msg cart-msg" role="status" hidden></p>
+</div>
+<div class="panel"><div class="scroll"><table id="cartTable"><thead><tr><th>SKU／商品名</th><th>喪失</th><th class="num">当店価格</th><th class="num">カート価格</th><th class="num">出品在庫</th><th class="num">予測利益</th><th class="num">利益率</th><th class="num">基準との差額</th><th class="num">最低販売価格</th><th>最終ジャッジ</th><th>詳細</th></tr></thead><tbody id="cartBody"></tbody></table></div>
+<div class="legend"><strong>基準との差額 ＝ 予測利益 − max（カート価格での税抜売上 × 最低利益率、最低利益額）</strong><br>＋：最低利益の基準を上回る ／ −：基準に届かない（赤字とは別） ／ 判定不可：原価・送料・手数料などが分からない（0 円として計算しない）。<br>利益は税抜で計算します（Amazon の価格は税込 ÷（1＋税率））。手数料はカート価格での Amazon の見積、ポイントは今の付与額（固定）です。最低販売価格は、手数料をカート価格での率として計算した概算です。<br>購入者区分（プライム会員など）でカートが分かれるときは、他社の閲覧割合の合計が 50% 以上なら喪失としています。</div>
+</div>
+</section>
+<section id="historySection" data-views="history" hidden>
+<div class="section-head"><h2>販売実績・履歴</h2><span>Amazon の自社出荷の注文（販売 SKU ごと）。発注判定の日販とは別の参考表示です。</span></div>
+<div id="salesBanner" class="banner" role="alert" hidden></div>
+<div class="panel">
+<div class="cart-controls"><label>検索 <input id="salesSearch" type="search" placeholder="SKU・WebCD・商品名"></label><span class="cart-status" id="salesStatus"></span></div>
+<p class="muted" id="salesWindows"></p>
+</div>
+<div class="panel"><div class="scroll"><table id="salesTable"><thead><tr><th>SKU／商品名</th><th>WebCD</th><th class="num">7日</th><th class="num">14日</th><th class="num">30日</th><th class="num">7日の日販 ÷ 30日の日販</th></tr></thead><tbody id="salesBody"></tbody></table></div>
+<div class="legend">各期間の終わりは同じ日（昨日まで）です。数の下は 1 日あたり。Amazon から取れていない日がある期間は「期間不足」で、0 個とは別です。カートを失っていた日・出品在庫が 0 の日も含むので、需要が減ったとは限りません。</div></div>
+</section>
+<section id="dataSection" data-views="data" hidden>
+<div class="section-head"><h2>データ・設定</h2><span>表示だけ。設定の変更はサーバーの settings.json で行います。</span></div>
+<div class="panel"><table class="info-table"><tbody id="dataBody"></tbody></table></div>
+</section>
+<footer>販売管理の卸在庫・発注残・原価と、Amazon の自社出荷の注文・出品・カート情報から、毎営業日の朝にサーバーで算出しています。この画面は閲覧専用です。自動発注・自動の価格変更は行いません。</footer>
+</main>
+</div>
+<script src="cart_calc.js"></script>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const ACTION=["要確認","納期超過","追加発注","要発注"];
+const OS_CLASS={"要発注":"os-need","追加発注":"os-add","納期超過":"os-late","要確認":"os-check","入荷待ち":"os-wait","在庫内":"os-within"};
+const round=v=>v===null||v===undefined?"":Math.round(v*100)/100;
+function csv(rows){return "﻿"+rows.map(row=>row.map(v=>{let s=String(v??"");if(typeof v==="string"&&/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}).join(",")).join("\r\n")}
+function cell(row,text,cls=""){let c=document.createElement("td");c.textContent=text??"";if(cls)c.className=cls;row.append(c);return c}
+function saveCsv(name,rows){let b=new Blob([csv(rows)],{type:"text/csv;charset=utf-8"});let url=URL.createObjectURL(b),a=document.createElement("a");a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+function todayJst(){return new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Tokyo"}).format(new Date())}
+function md(d){return d?Number(d.slice(5,7))+"/"+Number(d.slice(8,10)):""}
+function clock(t){return t?md(t.slice(0,10))+" "+t.slice(11,16):"—"}
+// JSON では Infinity を文字列で持っている。数に戻す。
+const revive=(k,v)=>v==="Infinity"?Infinity:v==="-Infinity"?-Infinity:v;
+async function getJson(path){const res=await fetch(path,{cache:"no-store"});if(!res.ok)throw Error(path+" を読めません（"+res.status+"）");return JSON.parse(await res.text(),revive)}
+
+let latest=null,resultRows=[];
+function selectedAlerts(r){
+ const mode=el("warehouseFilter").value||"action";
+ return r.alerts.filter(g=>{
+  if(mode==="all")return true;
+  if(!ACTION.includes(g.orderStatus))return false; // 入荷待ち・在庫内は「全件」でだけ出す
+  return mode==="action"||mode==="overall"&&(g.status==="欠品"||g.status==="緊急")||mode==="regional"&&g.status==="倉庫別緊急"||mode==="yoko"&&!!g.yokoCheck||mode==="osaka"&&!!g.osakaCheck;
+ });
+}
+function applyWarehouseFilter(){
+ if(!latest)return;
+ const chosen=new Set(selectedAlerts(latest.r).map(g=>g.code));
+ for(const {code,row} of resultRows)row.hidden=!chosen.has(code);
+ el("filterCount").textContent=chosen.size+"件 / "+latest.r.alerts.length+"件";
+ el("download").disabled=el("downloadSimple").disabled=chosen.size===0;
+}
+el("warehouseFilter").addEventListener("change",applyWarehouseFilter);
+function warehouseCell(row,value,status,detail=""){
+ const c=cell(row,"","warehouse-cell"+(value===null||value==="–"?" wh-na":status==="入荷確認"?" wh-zero":status==="発注・確保確認"?" wh-low":""));
+ const b=document.createElement("strong");b.textContent=value??"–";c.append(b);
+ if(detail){const sub=document.createElement("small");sub.textContent=detail;c.append(sub)}
+ return c;
+}
+function showBanner(status,r){
+ const today=todayJst(),lines=[];
+ const last=status&&status.lastSuccess?md(status.lastSuccess.stockDate)+" "+String(status.lastSuccess.finishedAt||"").slice(11,16):"なし";
+ if(status&&status.state==="失敗")lines.push("今朝の算出に失敗しました（最終成功: "+last+"）。理由: "+(status.error||"不明"));
+ else if(!r||r.stockDate!==today)lines.push("今日（"+md(today)+"）の結果がまだありません。表示しているのは "+(r?md(r.stockDate):"—")+" の結果です。");
+ el("banner").hidden=!lines.length;el("banner").textContent=lines.join("\n");
+}
+function display(r){
+ const p=r.params,days=p.days,target=p.target,c=r.counts;
+ latest={r,target,days};
+ el("metaStock").textContent=r.stockDate;el("metaPeriod").textContent=r.start+" ～ "+r.end+"（"+days+"日）";el("metaRun").textContent=clock(r.finishedAt);
+ el("metaParams").textContent="確保目標 "+target+"日・横浜配分 "+r.share+"%・規則 v"+r.ruleVersion;
+ el("orderNeeded").textContent=c.order_needed+" 件";el("overdue").textContent=c.overdue+" 件";el("awaiting").textContent=c.awaiting+" 件";
+ el("zeros").textContent=r.alerts.filter(x=>x.status==="欠品").length+" 件";
+ el("urgentCount").textContent=r.alerts.filter(x=>x.status==="緊急").length+" 件";
+ el("regionalCount").textContent=r.alerts.filter(x=>x.status==="倉庫別緊急").length+" 件";
+ el("total").textContent=r.alerts.length+" 件";
+ el("unmatchedCount").textContent=r.unknown.length+" 件";
+ el("summary").textContent=r.start+" ～ "+r.end+"（"+days+"日） ／ 定番 "+r.stockCount.toLocaleString()+"商品・照合 "+r.matched+"商品・注文 "+r.orderRows+"明細 ・在庫要確認 "+r.invalid.length+"件 ／ 在庫取得 "+r.stockDate+" ／ 前回比較 "+(r.prevStockDate??"なし")+" ／ 想定配分 横浜"+r.share+"%・大阪"+(100-r.share)+"%";
+ el("targetHeader").textContent=target+"日分必要数";
+ el("periodWarning").hidden=!r.warnings.length;el("periodWarning").textContent=r.warnings.join("\n");
+ const body=el("body");body.replaceChildren();resultRows=[];
+ for(const g of r.alerts){
+  let tr=document.createElement("tr");tr.className=g.orderStatus==="入荷待ち"?"awaiting-row":g.status==="欠品"?"zero-row":"urgent-row";
+  let c=cell(tr,"");let tag=document.createElement("span");tag.className="tag "+(g.status==="欠品"?"zero":g.status==="倉庫別緊急"?"regional":"urgent");tag.textContent=g.status;c.append(tag);
+  c=cell(tr,"");let os=document.createElement("span");os.className="order-status "+(OS_CLASS[g.orderStatus]||"");os.textContent=g.orderStatus||"—";c.append(os);
+  if(g.orderNote){let n=document.createElement("small");n.className="order-note";n.textContent=g.orderNote;c.append(n)}
+  cell(tr,g.code,"code");c=cell(tr,g.name,"name");if(g.spec){let small=document.createElement("small");small.textContent=g.spec;c.append(small)}
+  c=cell(tr,"","order-cell"+(g.cap===0?" no-stock":g.status==="倉庫別緊急"?" ref-only":""));let strong=document.createElement("strong");strong.textContent=g.cap;c.append(strong);let label=document.createElement("small");label.textContent=g.cap===0?"確保不可":g.status==="倉庫別緊急"?"全体参考値":"個まで";c.append(label);
+  c=cell(tr,"","route-cell");for(const [name,check] of [["横浜",g.yokoCheck],["大阪",g.osakaCheck]]){if(!check)continue;let t=document.createElement("span");t.className=check==="入荷確認"?"route-zero":"route-low";t.textContent=name+"："+check;c.append(t)}
+  if(!g.yokoCheck&&!g.osakaCheck)c.textContent="全体在庫を確認";
+  warehouseCell(tr,g.g,g.yokoCheck);warehouseCell(tr,g.osaka,g.osakaCheck,g.special?"八尾 "+(g.h??"–")+" / 八尾2 "+(g.i??"–"):"八尾");warehouseCell(tr,g.special?g.j:"–","");
+  cell(tr,g.stock,"num");cell(tr,g.needed,"num");cell(tr,g.short,"num"+(g.short>0?" short-cell":""));
+  cell(tr,g.backlog??"不明","num");cell(tr,g.dueDate??"");cell(tr,g.shortAfter??"","num"+(g.shortAfter>0?" short-cell":""));
+  cell(tr,g.units,"num");cell(tr,round(g.coverage),"num"+(g.coverage<5?" coverage-low":""));
+  cell(tr,g.reason||"","reason");
+  for(const value of [g.h,g.special?(g.i??"–"):"–",round(g.shortDaily),g.delta===null||g.delta===undefined?"–":(g.delta>0?"+":"")+g.delta,round(g.decline),g.backlogYoko??"不明",g.backlogOsaka??"不明"])cell(tr,value,"num extra");
+  body.append(tr);resultRows.push({code:g.code,row:tr});
+ }
+ if(!r.alerts.length){let tr=document.createElement("tr");let c=cell(tr,"対象商品はありません。");c.colSpan=25;body.append(tr)}
+ el("downloadUnknown").disabled=!r.unknown.length&&!r.invalid.length;
+ applyWarehouseFilter();
+ renderDashboard(r);renderCart(r);renderData(r);renderSales(r);
+ el("updated").textContent="更新 "+(r.finishedAt?r.finishedAt.slice(0,10).replaceAll("-","/")+" "+r.finishedAt.slice(11,16)+" JST":"—");
+ loaded=true;applyView();
+}
+const ORDER_HEAD=["発注状況","発注残（横浜）","発注残（大阪）","発注残（合計）","最早希望納期","発注後不足数","発注状況の補足"];
+const orderCols=g=>[g.orderStatus??"",g.backlogYoko??"",g.backlogOsaka??"",g.backlog??"",g.dueDate??"",g.shortAfter??"",g.orderNote??""];
+let showDetail=false;
+el("toggleDetail").addEventListener("click",()=>{showDetail=!showDetail;el("result").className=showDetail?"show-detail":"";el("toggleDetail").textContent=showDetail?"詳細列を隠す":"詳細列を表示";el("toggleDetail").setAttribute("aria-expanded",String(showDetail))});
+el("print").addEventListener("click",()=>window.print());
+// CSV の既存の列は現行 HTML と同じ順番。発注状況の列は末尾に足す。
+el("downloadSimple").addEventListener("click",()=>{
+ if(!latest)return;const {r,target,days}=latest;
+ const h=["判定","WebCD","商品名","規格","発注目安（全体確保上限・倉庫別緊急は参考値）","発注・補充確認先","横浜在庫","大阪在庫","八尾在庫","八尾2在庫（対象商品のみ）","西在庫（対象商品のみ）","対象卸在庫","目標必要数（"+target+"日分）","不足数","販売実数（"+days+"日）","在庫日数","確認理由",...ORDER_HEAD];
+ const rows=selectedAlerts(r).map(g=>[g.status,g.code,g.name,g.spec,g.cap,g.warehouseAction,g.g,g.osaka,g.h,g.special?g.i:"",g.special?g.j:"",g.stock,g.needed,g.short,g.units,round(g.coverage),g.reason,...orderCols(g)]);
+ saveCsv("卸在庫_発注用_"+r.stockDate.replaceAll("-","")+".csv",[h,...rows]);
+});
+el("download").addEventListener("click",()=>{
+ if(!latest)return;const {r,target,days}=latest;
+ const h=["判定","WebCD","商品CD","商品名","規格","仕入先名","販売SKU","集計開始","集計終了","集計日数","Amazon注文数量（販売単位）","販売数量（卸単位換算）","平均日販","在庫横浜","在庫八尾","在庫八尾2","在庫西","対象倉庫","卸在庫合計","在庫日数",target+"日分必要数","現時点確保可能上限","卸在庫不足数","直近3日平均日販","前回在庫差","卸在庫純減/日","純減ペース推定在庫日数","確認理由","発注・補充確認先","大阪在庫","横浜想定在庫日数","大阪想定在庫日数","横浜想定販売配分（%）","注意",...ORDER_HEAD];
+ const rows=selectedAlerts(r).map(g=>[g.status,g.code,g.jan,g.name,g.spec,g.supplier,g.sku,r.start,r.end,days,g.ordered,g.units,round(g.daily),g.g,g.h,g.special?g.i:"",g.special?g.j:"",g.special?"G+H+I+J":"G+H",g.stock,round(g.coverage),g.needed,g.cap,g.short,round(g.shortDaily),g.delta??"",round(g.decline),round(g.trendCoverage),g.reason,g.warehouseAction,g.osaka,round(g.yokoDays),round(g.osakaDays),r.share,"地域別需要は想定配分。自社在庫・入荷予定・発注ロット未考慮",...orderCols(g)]);
+ saveCsv("卸在庫_緊急発注_"+r.end.replaceAll("-","")+".csv",[h,...rows]);
+});
+el("downloadUnknown").addEventListener("click",()=>{
+ if(!latest)return;const {r}=latest;saveCsv("卸在庫_照合要確認_"+r.end.replaceAll("-","")+".csv",[["販売SKU","商品名","販売数量（販売単位）","理由"],...r.unknown.map(g=>[g.sku,g.name,g.qty,g.reason]),...r.invalid.map(g=>[g.sku,g.name,g.ordered,"対象卸在庫の数値が空欄または不正"])]);
+});
+
+// ---- 表示の切り替え（左メニュー）。URL の # で覚える ----
+let loaded=false;
+const VIEWS=["dashboard","orders","cart","history","data"];
+function currentView(){const v=location.hash.slice(1);return VIEWS.includes(v)?v:"dashboard"}
+function applyView(){
+ const v=currentView();
+ for(const a of document.querySelectorAll("[data-nav]")){if(a.dataset.nav===v)a.setAttribute("aria-current","page");else a.removeAttribute("aria-current")}
+ for(const sec of document.querySelectorAll("[data-views]"))sec.hidden=!loaded||!sec.dataset.views.split(" ").includes(v);
+}
+window.addEventListener("hashchange",applyView);
+const yen=v=>v===null||v===undefined?"—":Number(v).toLocaleString("ja-JP");
+const signed=v=>v===null||v===undefined?"—":(v>0?"+":"")+Number(v).toLocaleString("ja-JP");
+const pct=v=>v===null||v===undefined?"—":Number(v).toFixed(2)+"%";
+
+// ---- ダッシュボード ----
+function renderDashboard(r){
+ const count=s=>r.alerts.filter(x=>x.status===s).length;
+ el("dashZero").textContent=count("欠品");el("dashUrgent").textContent=count("緊急");el("dashRegional").textContent=count("倉庫別緊急");
+ const c=r.cart&&r.cart.counts;
+ el("dashCart").textContent=c?String(c.new+c.continued):"—";
+ el("dashCartSub").textContent=c?"新規 "+c.new+" ／ 継続 "+c.continued:"カート情報なし";
+ const actions=r.alerts.filter(g=>ACTION.includes(g.orderStatus));
+ const shown=actions.slice(0,5);
+ el("dashOrderNote").textContent="要対応 "+actions.length+"件中 "+shown.length+"件を表示";
+ const body=el("dashOrders");body.replaceChildren();
+ for(const g of shown){
+  const tr=document.createElement("tr");
+  cell(tr,g.status,g.status==="欠品"?"st-zero":"st-urgent");cell(tr,g.orderStatus||"—");
+  const n=cell(tr,g.code+"　"+g.name,"name");
+  cell(tr,g.g??"–","num");cell(tr,g.osaka??"–","num");cell(tr,g.special?(g.j??"–"):"—","num");
+  cell(tr,g.status==="倉庫別緊急"?g.cap+"（参考）":g.cap,"num");cell(tr,g.short,"num");
+  cell(tr,[g.yokoCheck&&"横浜",g.osakaCheck&&"大阪"].filter(Boolean).join("・")||"全体");cell(tr,g.reason||"");
+  body.append(tr);
+ }
+ if(!shown.length){const tr=document.createElement("tr");const c2=cell(tr,"要対応の商品はありません。");c2.colSpan=10;body.append(tr)}
+}
+
+// ---- カート喪失・利益 ----
+const JUDGE_CLASS={"変更可":"j-ok","見送り":"j-skip","赤字":"j-loss","補充優先":"j-stock","判定不可":"j-na"};
+let cartView=null; // {r, rate, amount, rows:[{row, calc}]}
+function cartSettings(){return {rate:Number(el("cartRate").value),amount:Number(el("cartAmount").value)}}
+function renderCart(r){
+ const cart=r.cart;
+ cartView=null;
+ el("cartBody").replaceChildren();el("cartChips").replaceChildren();
+ const banner=el("cartBanner"),msg=el("cartMsg");banner.hidden=true;msg.hidden=true;
+ if(!cart){msg.hidden=false;msg.textContent="この日の結果には、カート喪失の情報がありません（第2次開発より前の結果か、夜の取得がまだ動いていません）。";el("cartStatus").textContent="";el("cartCsv").disabled=true;return}
+ if(cart.status==="error"){banner.hidden=false;banner.textContent="カート喪失の判定ができませんでした。理由: "+cart.error;el("cartCsv").disabled=true;return}
+ if(cart.status==="stale"){
+  const last=cart.lastRun?(cart.lastRun.obs_date+" "+(cart.lastRun.status||"")+(cart.lastRun.error?"（"+cart.lastRun.error+"）":"")):"なし";
+  banner.hidden=false;banner.textContent="今朝のカート情報を更新できませんでした。表示しているのは "+(cart.obsDate||"—")+" の観測で、すべて判定不可にしています。最後の夜の取得: "+last;
+ }else if(cart.status==="partial"){banner.hidden=false;banner.textContent="夜のカート取得が一部失敗しました。取れなかった商品は判定不可です。"}
+ el("cartRate").value=cart.settings.rate;el("cartAmount").value=cart.settings.amount;
+ cartView={r,base:cart.settings};
+ recalcCart();
+}
+function recalcCart(){
+ if(!cartView)return;
+ const {rate,amount}=cartSettings();
+ const problem=CartCalc.checkSettings(rate,amount);
+ const msg=el("cartMsg");
+ if(problem){msg.hidden=false;msg.className="msg err cart-msg";msg.textContent=problem;return}
+ const changed=rate!==cartView.base.rate||amount!==cartView.base.amount;
+ msg.hidden=!changed;msg.className="msg cart-msg";msg.textContent=changed?"試算中: 最低利益率 "+rate+"%・最低利益額 "+amount+" 円（設定値 "+cartView.base.rate+"%・"+cartView.base.amount+" 円）。保存はされません。":"";
+ const order=CartCalc.JUDGE_ORDER;
+ cartView.rate=rate;cartView.amount=amount;
+ cartView.rows=cartView.r.cart.rows.map(row=>({row,calc:CartCalc.recalc(row,rate,amount)}))
+  .sort((a,b)=>(b.row.isNew-a.row.isNew)||(order.indexOf(a.calc.judge)-order.indexOf(b.calc.judge))||((b.calc.diff??-1e12)-(a.calc.diff??-1e12))||a.row.sku.localeCompare(b.row.sku));
+ drawCart();
+}
+function cartSelected(){
+ if(!cartView)return [];
+ const mode=el("cartFilter").value,q=el("cartSearch").value.trim().toLowerCase();
+ return cartView.rows.filter(({row,calc})=>{
+  if(mode==="new"&&!row.isNew)return false;
+  if(mode==="ok"&&calc.judge!=="変更可")return false;
+  if(mode==="skip"&&calc.judge!=="見送り"&&calc.judge!=="赤字")return false;
+  if(mode==="na"&&calc.judge!=="判定不可")return false;
+  if(mode==="stock"&&calc.judge!=="補充優先")return false;
+  if(q&&![row.sku,row.code,row.asin,row.name].some(v=>String(v??"").toLowerCase().includes(q)))return false;
+  return true;
+ });
+}
+function drawCart(){
+ const rows=cartSelected(),all=cartView.rows,c=cartView.r.cart.counts;
+ const chips=el("cartChips");chips.replaceChildren();
+ const n=j=>all.filter(x=>x.calc.judge===j).length;
+ for(const [label,cls,count] of [["変更可","j-ok",n("変更可")],["見送り・赤字","j-skip",n("見送り")+n("赤字")],["補充優先","j-stock",n("補充優先")],["判定不可","j-na",n("判定不可")]]){const s=document.createElement("span");s.className="chip "+cls;s.textContent=label+" "+count+"件";chips.append(s)}
+ const state={ok:"カート取得正常",partial:"カート取得 一部失敗",stale:"カート情報が古い"}[cartView.r.cart.status]||"";
+ el("cartStatus").textContent=state+"｜喪失 "+(c.new+c.continued)+"商品（ASIN）・"+all.length+" SKU ｜表示 "+rows.length+"件";
+ el("cartCsv").disabled=!rows.length;
+ const body=el("cartBody");body.replaceChildren();
+ for(const {row,calc} of rows){
+  const tr=document.createElement("tr");
+  const name=cell(tr,"","name");const nm=document.createElement("span");nm.className="nm";nm.title=row.name||"";const sk=document.createElement("span");sk.className="sku";sk.textContent=row.sku;nm.append(sk,row.name||"");name.append(nm);const small=document.createElement("small");small.textContent=(row.kind?row.kind+" "+(row.code??"")+" ／ ":"")+"ASIN "+row.asin;name.append(small);
+  const lost=cell(tr,row.isNew?"新規":"継続");const ls=document.createElement("small");ls.className="sub";ls.textContent=(row.firstSeen||"").slice(0,10)+(row.otherShare!==null&&row.otherShare<100?" 区分割れ "+row.otherShare+"%":"")+(row.stale?" 情報更新不可":"");lost.append(ls);
+  cell(tr,yen(row.ownPrice),"num");
+  const cp=cell(tr,yen(row.cartPrice),"num");const cs=document.createElement("small");cs.className="sub";cs.textContent=(row.cartFulfillment==="AFN"?"FBA":row.cartFulfillment==="MFN"?"自社出荷":"")+(row.cartShipping?" 送料 "+yen(row.cartShipping):"");cp.append(cs);
+  cell(tr,row.quantity??"—","num"+(row.quantity===0?" zero-stock":""));
+  cell(tr,yen(calc.profit),"num strong"+(calc.profit<0?" neg":""));
+  cell(tr,pct(calc.rate),"num"+(calc.rate===null?"":calc.rate<cartView.rate?" neg":" pos"));
+  cell(tr,signed(calc.diff),"num strong"+(calc.diff===null?"":calc.diff<0?" neg":" pos"));
+  cell(tr,yen(calc.minPrice),"num");
+  const jc=cell(tr,"");const j=document.createElement("span");j.className="judge "+JUDGE_CLASS[calc.judge];j.textContent=calc.judge;jc.append(j);
+  const why=[...row.reasons,...row.notes];if(why.length){const w=document.createElement("small");w.className="sub";w.textContent=why.join("・");jc.append(w)}
+  const dc=cell(tr,"");const btn=document.createElement("button");btn.className="link";btn.textContent="詳細";btn.setAttribute("aria-expanded","false");dc.append(btn);
+  const detail=document.createElement("tr");detail.className="detail-row";detail.hidden=true;const td=document.createElement("td");td.colSpan=11;td.append(cartDetail(row,calc));detail.append(td);
+  btn.addEventListener("click",()=>{detail.hidden=!detail.hidden;btn.setAttribute("aria-expanded",String(!detail.hidden))});
+  body.append(tr,detail);
+ }
+ if(!rows.length){const tr=document.createElement("tr");const c2=cell(tr,all.length?"条件に合う商品はありません。":"カートを失っている商品はありません。");c2.colSpan=11;body.append(tr)}
+}
+function cartDetail(row,calc){
+ const dl=document.createElement("dl");dl.className="detail-grid";
+ const items=[
+  ["税抜売上（カート価格 ÷ (1＋税率)）",yen(calc.sales)],["税率",row.taxRate===null?"—":row.taxRate+"%"],
+  ["仕入額（原価 ÷ 0.95／0.958）",yen(row.purchase===null?null:Math.round(row.purchase))],["送料（自社負担・税抜）",yen(row.shippingCost)+(row.shippingKind?"（"+row.shippingKind+"）":"")],
+  ["販売手数料（見積・税抜）",yen(row.fee)],["ポイント（税込の付与額）",yen(row.points)],
+  ["最低必要利益",yen(calc.required)],["カート出品者",(row.cartSeller||"—")+(row.cartFulfillment?"（"+row.cartFulfillment+"）":"")],
+  ["カートの商品価格・送料",yen(row.cartListPrice)+" ／ "+yen(row.cartShipping)],["当店の送料",yen(row.ownShipping)],
+  ["他社の閲覧割合",row.otherShare===null?"—":row.otherShare+"%"],["喪失を確認した日時",(row.firstSeen||"—").replace("T"," ").slice(0,16)],
+  ["直前に獲得していた観測日",row.lastWon||"—"],["原価の出どころ",row.kind?row.kind+" "+(row.code??""):"—"],
+  ["カート取得時刻",(cartView.r.cart.fetchedAt||"—").replace("T"," ").slice(0,16)],["販売（7日／14日／30日）",salesText(cartView.r,row.sku)],["判定理由・補足",[...row.reasons,...row.notes].join("・")||"—"],
+ ];
+ for(const [k,v] of items){const d=document.createElement("div");const dt=document.createElement("dt");dt.textContent=k;const dd=document.createElement("dd");dd.textContent=v;d.append(dt,dd);dl.append(d)}
+ const wrap=document.createElement("div");wrap.append(dl);
+ const a=document.createElement("a");a.href="https://www.amazon.co.jp/dp/"+encodeURIComponent(row.asin);a.target="_blank";a.rel="noopener noreferrer";a.textContent="Amazon の商品ページを開く";
+ const p=document.createElement("p");p.className="muted";p.append(a);wrap.append(p);
+ return wrap;
+}
+el("cartRecalc").addEventListener("click",recalcCart);
+el("cartReset").addEventListener("click",()=>{if(!cartView)return;el("cartRate").value=cartView.base.rate;el("cartAmount").value=cartView.base.amount;recalcCart()});
+for(const id of ["cartRate","cartAmount"])el(id).addEventListener("keydown",e=>{if(e.key==="Enter")recalcCart()});
+el("cartFilter").addEventListener("change",()=>{if(cartView)drawCart()});
+el("cartSearch").addEventListener("input",()=>{if(cartView)drawCart()});
+// CSV は画面と同じ条件（フィルター・検索・再計算後の値）。不明は空欄。列は v2.0 22.4 の順。
+el("cartCsv").addEventListener("click",()=>{
+ if(!cartView)return;const r=cartView.r,cart=r.cart;
+ const h=["業務日","喪失確認日時","新規継続","marketplace_id","WEBコード","SKU","ASIN","商品名","自社価格","自社購入者送料","カート価格","カート購入者送料","想定変更後商品価格","Amazon出品在庫","予測売上","仕入原価","販売手数料","ポイント等","配送費","梱包費","その他変動費","予測利益額","予測利益率","最低利益率","最低利益額","最低必要利益","基準との差額","最低販売価格","最終ジャッジ","判定理由","対応状況","商品URL","カート取得時刻","費用データ更新時刻","rule_version","税基準"];
+ const blank=v=>v===null||v===undefined?"":v;
+ const rows=cartSelected().map(({row,calc})=>[r.stockDate,blank(row.firstSeen),row.isNew?"新規":"継続","A1VC38T7YXB528",blank(row.code),row.sku,row.asin,blank(row.name),blank(row.ownPrice),blank(row.ownShipping),blank(row.cartListPrice),blank(row.cartShipping),blank(row.cartPrice),blank(row.quantity),blank(calc.sales),row.purchase===null?"":Math.round(row.purchase),blank(row.fee),blank(row.points),blank(row.shippingCost),"","",blank(calc.profit),blank(calc.rate),cartView.rate,cartView.amount,blank(calc.required),blank(calc.diff),blank(calc.minPrice),calc.judge,[...row.reasons,...row.notes].join("・"),"未対応","https://www.amazon.co.jp/dp/"+row.asin,blank(cart.fetchedAt),blank(r.finishedAt),"cart-1","売上・費用は税抜（価格は税込）"]);
+ saveCsv("Amazon_カート喪失_利益判定_"+r.stockDate.replaceAll("-","")+".csv",[h,...rows]);
+});
+
+// ---- 販売実績・履歴（7／14／30 日） ----
+const WINDOW_LABEL=w=>w.complete?w.days+"日（"+w.start.slice(5).replace("-","/")+"～）":w.days+"日 期間不足（"+w.covered+"／"+w.days+"日）";
+function salesItem(r,sku){const s=r.sales;return s&&s.items?s.items.find(i=>i.sku===sku):null}
+function salesText(r,sku){
+ const s=r.sales;if(!s||!s.windows)return "—";
+ const it=salesItem(r,sku);
+ return s.windows.map((w,n)=>!w.complete?"期間不足":String(it?it.qty[n]:0)).join("／")+" 個";
+}
+function renderSales(r){
+ const s=r.sales,banner=el("salesBanner");banner.hidden=true;
+ el("salesBody").replaceChildren();el("salesWindows").textContent="";el("salesStatus").textContent="";
+ if(!s){banner.hidden=false;banner.textContent="この日の結果には、販売の比較がありません（第2次開発より前の結果です）。";return}
+ if(s.status==="error"){banner.hidden=false;banner.textContent="販売の比較を作れませんでした。理由: "+s.error;return}
+ el("salesWindows").textContent="集計の終わり "+s.end+" ／ "+s.windows.map(WINDOW_LABEL).join(" ・ ");
+ if(s.windows.some(w=>!w.complete)){banner.hidden=false;banner.textContent="Amazon から取れていない日があります。その日を含む期間は「期間不足」として数を出していません（保存がたまると埋まります）。"}
+ drawSales();
+}
+function drawSales(){
+ const s=latest&&latest.r.sales;if(!s||!s.items)return;
+ const q=el("salesSearch").value.trim().toLowerCase();
+ const rows=s.items.filter(i=>!q||[i.sku,i.webcd,i.name].some(v=>String(v??"").toLowerCase().includes(q)));
+ el("salesStatus").textContent="販売のあった SKU "+s.items.length+"件 ｜表示 "+Math.min(rows.length,500)+"件"+(rows.length>500?"（先頭 500 件。検索で絞ってください）":"");
+ const body=el("salesBody");body.replaceChildren();
+ for(const i of rows.slice(0,500)){
+  const tr=document.createElement("tr");
+  const n=cell(tr,"","name");const sk=document.createElement("strong");sk.textContent=i.sku+"　";n.append(sk,i.name||"");
+  cell(tr,i.webcd||"未照合");
+  s.windows.forEach((w,k)=>{const c=cell(tr,w.complete?String(i.qty[k]):"期間不足","num");if(w.complete){const sm=document.createElement("small");sm.textContent=i.perDay[k].toFixed(2)+"／日";c.append(sm)}});
+  const a=i.perDay[0],b=i.perDay[2];
+  cell(tr,a===null||b===null||b===0?"—":Math.round(a/b*100)+"%","num");
+  body.append(tr);
+ }
+ if(!rows.length){const tr=document.createElement("tr");const c=cell(tr,"条件に合う商品はありません。");c.colSpan=6;body.append(tr)}
+}
+el("salesSearch").addEventListener("input",drawSales);
+
+// ---- データ・設定 ----
+function renderData(r){
+ const cart=r.cart||{},last=cart.lastRun||{},w=cart.watched||{},st=w.states||{};
+ const rows=[
+  ["卸在庫チェック 最終算出",clock(r.finishedAt)+"（在庫取得日 "+r.stockDate+"）"],
+  ["卸在庫チェックの条件","集計 "+r.params.days+"日・確保目標 "+r.params.target+"日・横浜配分 "+r.share+"%・規則 v"+r.ruleVersion],
+  ["カート 観測日",cart.obsDate||"—"],
+  ["カート 夜の取得（最後の実行）",last.obs_date?last.obs_date+" "+(last.status||"")+(last.error?"（"+last.error+"）":""):"—"],
+  ["カート 取得した ASIN",w.asins?w.asins+"（獲得 "+(st.WON||0)+"・喪失 "+(st.LOST||0)+"・おすすめ出品なし "+(st.NO_FEATURED||0)+"・不明 "+(st.UNKNOWN||0)+"）":"—"],
+  ["最低利益率・最低利益額（設定値）",cart.settings?cart.settings.rate+"%・"+cart.settings.amount+" 円":"—"],
+  ["仕入額","原単価 × 数量 ÷ 0.95（アロン化成・パナソニック エイジフリーは ÷ 0.958）。見積は構成商品ごと"],
+  ["送料（自社負担・税抜）","宅配便 500 円・ネコポス 200 円・仕入額 10,000 円以上は 0 円"],
+ ];
+ const body=el("dataBody");body.replaceChildren();
+ for(const [k,v] of rows){const tr=document.createElement("tr");const th=document.createElement("th");th.textContent=k;tr.append(th);cell(tr,v);body.append(tr)}
+}
+
+let status=null;
+async function showDate(path){
+ const r=await getJson(path);
+ display(r);showBanner(status,latest&&latest.r);
+ el("loadMsg").hidden=true;
+}
+el("dateSelect").addEventListener("change",async()=>{
+ const d=el("dateSelect").value;
+ try{await showDate(d?"data/results/"+d+".json":"data/latest.json")}catch(e){el("loadMsg").hidden=false;el("loadMsg").className="msg err";el("loadMsg").textContent=e.message}
+});
+(async()=>{
+ try{status=await getJson("data/status.json")}catch(e){status=null}
+ try{
+  const index=await getJson("data/results/index.json").catch(()=>({dates:[]}));
+  const sel=el("dateSelect");sel.replaceChildren();
+  const first=document.createElement("option");first.value="";first.textContent="最新";sel.append(first);
+  for(const d of index.dates){const o=document.createElement("option");o.value=d;o.textContent=d;sel.append(o)}
+  await showDate("data/latest.json");
+ }catch(e){
+  showBanner(status,null);
+  el("loadMsg").className="msg err";el("loadMsg").textContent="結果がまだありません。"+(status?"":"（"+e.message+"）");
+ }
+})();
+</script>
+</body>
+</html>

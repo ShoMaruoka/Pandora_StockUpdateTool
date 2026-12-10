@@ -74,6 +74,13 @@ ALERT_HIDDEN = (
     "notify_chatwork",
     "wholesale_stock",
     "pyodbc",
+    # 第 2 次開発: カート喪失・利益判定（_cart）と 7／14／30 日の販売比較（_sales）。どちらも関数の中で読み込む
+    "cart_judge",
+    "cart_cost",
+    "cart_profit",
+    "cart_rules",
+    "cart_store",
+    "sales_summary",
 )
 # カート喪失・利益判定の深夜の取得で、関数の中で読み込むモジュール（ログは wholesale_alert の仕組みを使う）。
 CART_HIDDEN = (

@@ -5,3 +5,5 @@ output/
 __pycache__/
 build/
 dist/
+data/
+wholesale_alert_web/
