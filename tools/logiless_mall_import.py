@@ -28,6 +28,8 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
   次の営業日に出荷するとして、着日はその翌日（土曜・祝日でもよい）。基準はモールの注文日時（logiless_order_csv.default_arrival_date）
 - Amazon の受注は、商品の配送パターン（セラーセントラル）の名前がすべて（メール便）ならネコポス、それ以外は佐川にする
   （2026-12-09 担当者の要望。ロジレスは Amazon をすべて佐川にする）。読めなければ佐川にして知らせる（amazon_ship_pattern）
+- 取り込んだ回は、作られた受注のうちネコポスを横浜倉庫（120）・大阪第１倉庫（400）以外に引き当てた明細を、
+  取込結果の警告（区分「ネコポス倉庫」）に載せる（2026-12-10 担当者の要望。nekopos_warehouse）
 
 設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
     LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
@@ -137,10 +139,13 @@ def run(
     fetch_held=None,
     closed_day=None,
     ship_method=None,
+    check_warehouses=None,
 ) -> RunResult:
     """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path)・fetch_held(codes) は外から渡す（テストで差し替える）。
     import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。
-    fetch_held(codes) は住所待ちで保留した受注を受注コードで読み直し、{受注コード: 受注} を返す（見つからない受注は入れない）。"""
+    fetch_held(codes) は住所待ちで保留した受注を受注コードで読み直し、{受注コード: 受注} を返す（見つからない受注は入れない）。
+    check_warehouses(successes) は、この回で作られた受注のうちネコポスを横浜倉庫・大阪第１倉庫以外に引き当てた明細を、
+    取込結果の警告の行にして返す（nekopos_warehouse.check）。"""
     from logiless_order_csv import DOCUMENT_STATUS_NAMES, build_rows, encode_csv, write_atomic
     from logiless_tw230 import split_new
 
@@ -195,6 +200,7 @@ def run(
                 result.csv_path = move_to(result.csv_path, archive_dir / "failed")
                 raise  # 位置を進めない。次の回が取り直し、行が入った受注は照合で外れる
             result.csv_path = move_to(result.csv_path, archive_dir / "done")
+            add_warehouse_warnings(result.sp_report, check_warehouses)
         for code in dict.fromkeys(row["受注コード"] for row in rows):
             placed[code] = {"placed_at": now.strftime(TIME_FORMAT), "notified": False}
 
@@ -213,6 +219,19 @@ def run(
     result.missing = check_placed(state, states, now)
     state["last_until"] = until.strftime(TIME_FORMAT)
     return result
+
+
+def add_warehouse_warnings(report: "SpReport | None", check_warehouses) -> None:
+    """ネコポスの受注の引当倉庫の警告を取込結果に足す（2026-12-10 担当者の要望）。
+    確かめられなくても取込は成功しているので止めず、そのことを警告にする。"""
+    if report is None or check_warehouses is None or not report.successes:
+        return
+    from nekopos_warehouse import failure_row
+
+    try:
+        report.warnings.extend(check_warehouses(report.successes))
+    except Exception as exc:  # noqa: BLE001 取込のあとなので、どんな失敗でも回は止めない
+        report.warnings.append(failure_row(exc))
 
 
 def apply_ship_pattern(order: dict, ship_method, result: RunResult) -> dict:
@@ -704,6 +723,7 @@ def _main(args: list[str], log) -> int:
         from logiless_api import api_get, load_store, refresh_access_token
         from logiless_orders import fetch_orders, fetch_orders_by_code
         from logiless_tw230 import read_states
+        from nekopos_warehouse import check as nekopos_check
         from ship_source import connect
         from wholesale_stock import load_config, redact
 
@@ -728,6 +748,7 @@ def _main(args: list[str], log) -> int:
             fetch_held=lambda codes: fetch_orders_by_code(store, api_get, refresh_access_token, codes),
             closed_day=report_closed_checker(cursor, log),
             ship_method=amazon_ship_method(),
+            check_warehouses=lambda successes: nekopos_check(cursor, successes),
         )
     except (Exception, SystemExit) as exc:
         result = RunResult(status="failed", reason=_public_reason(exc))

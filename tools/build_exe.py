@@ -3,6 +3,8 @@
     py -3 tools/build_exe.py                        dist/nightly_amazon.exe（夜間在庫更新）
     py -3 tools/build_exe.py amazon_ship_confirm    dist/amazon_ship_confirm.exe（Amazon 出荷通知）
     py -3 tools/build_exe.py logiless_mall_import   dist/logiless_mall_import.exe（注残取込 ロジレス_mall）
+    py -3 tools/build_exe.py wholesale_alert        dist/wholesale_alert.exe（卸在庫・緊急発注チェック）
+    py -3 tools/build_exe.py logiless_token_check   dist/logiless_token_check.exe（ロジレスのトークンの期限監視）
 
 ビルドの前にテストを流し、失敗したら exe は作らない。
 """
@@ -50,6 +52,7 @@ MALL_HIDDEN = (
     "logiless_orders",
     "logiless_order_csv",
     "logiless_tw230",
+    "nekopos_warehouse",  # ネコポスの引当倉庫の警告
     "notify_chatwork",
     "ship_rules",
     "ship_source",
@@ -58,10 +61,26 @@ MALL_HIDDEN = (
     "jpholiday",
     "pyodbc",
 )
+# 卸在庫・緊急発注チェックで、関数の中で読み込むモジュール。
+ALERT_HIDDEN = (
+    "alert_stock",
+    "amazon_listings",
+    "amazon_report",
+    "amazon_sales",
+    "business_day",
+    "jpholiday",
+    "notify_chatwork",
+    "wholesale_stock",
+    "pyodbc",
+)
+# ロジレスのトークンの期限監視で、関数の中で読み込むモジュール。
+TOKEN_HIDDEN = ("notify_chatwork",)
 TARGETS = {
     "nightly_amazon": {"script": "nightly_amazon.py", "hidden": HIDDEN},
     "amazon_ship_confirm": {"script": "amazon_ship_confirm.py", "hidden": SHIP_HIDDEN},
     "logiless_mall_import": {"script": "logiless_mall_import.py", "hidden": MALL_HIDDEN},
+    "wholesale_alert": {"script": "wholesale_alert.py", "hidden": ALERT_HIDDEN},
+    "logiless_token_check": {"script": "logiless_token_check.py", "hidden": TOKEN_HIDDEN},
 }
 DEFAULT = "nightly_amazon"
 REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")
