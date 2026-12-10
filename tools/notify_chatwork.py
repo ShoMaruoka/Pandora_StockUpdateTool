@@ -13,18 +13,31 @@ API = "https://api.chatwork.com/v2"
 FILE_LIMIT = 5 * 1024 * 1024
 UPDATED_COLUMNS = ["出品者SKU", "WebCD", "商品名", "更新前数量", "更新後数量"]
 REJECTED_COLUMNS = UPDATED_COLUMNS + ["理由"]
+# モールごとの文面・列名・ファイル名の頭。省いたときは Amazon（夜間在庫更新）の今の文面のまま。
+AMAZON = {"title": "夜間在庫更新", "mall": "Amazon", "sku": "出品者SKU", "prefix": "amazon"}
+MERCARI = {"title": "メルカリ在庫更新", "mall": "メルカリ", "sku": "商品管理コード", "prefix": "mercari"}
+
+
+def updated_columns(profile: dict = AMAZON) -> list[str]:
+    return [profile["sku"]] + UPDATED_COLUMNS[1:]
+
+
+def rejected_columns(profile: dict = AMAZON) -> list[str]:
+    return updated_columns(profile) + ["理由"]
+
+
 from secrets_dir import config_path
 
 CONFIG_PATH = config_path("chatwork.json")
 
 
-def build_notice(*, dry_run, action, reason, sent_count, audit_rows, notify_held=False, stamp="20261009_030000", limited=False) -> dict | None:
+def build_notice(*, dry_run, action, reason, sent_count, audit_rows, notify_held=False, stamp="20261009_030000", limited=False, profile: dict = AMAZON) -> dict | None:
     """更新結果の1投稿。dry-run は None。"""
     if dry_run or action == "held":
         return None
     if action == "failed":
         return {
-            "message": f"夜間在庫更新が失敗しました。送った件数 {sent_count}。理由: {reason}",
+            "message": f"{profile['title']}が失敗しました。送った件数 {sent_count}。理由: {reason}",
             "csv": None,
             "filename": None,
         }
@@ -33,14 +46,14 @@ def build_notice(*, dry_run, action, reason, sent_count, audit_rows, notify_held
     updated = [row for row in audit_rows if row.get("送るかどうか") == "送る"]
     if not updated:
         return None
-    payload = _csv_bytes(updated)
-    message = f"夜間在庫更新が完了しました。更新 {len(updated)} 件。"
+    payload = _csv_bytes(updated, updated_columns(profile))
+    message = f"{profile['title']}が完了しました。更新 {len(updated)} 件。"
     if limited:
         message += "指定したSKUだけを更新しました。"
     if len(payload) > FILE_LIMIT:
         message += "CSVが5MBを超えたため、ファイルは添付していません。"
         return {"message": message, "csv": None, "filename": None}
-    return {"message": message, "csv": payload, "filename": f"amazon_updated_{stamp}.csv"}
+    return {"message": message, "csv": payload, "filename": f"{profile['prefix']}_updated_{stamp}.csv"}
 
 
 def zeroed_rows(audit_rows) -> list[dict]:
@@ -72,7 +85,7 @@ def with_elapsed(notice: dict, elapsed: str | None) -> dict:
     return notice
 
 
-def build_notices(*, dry_run, action, reason, sent_count, audit_rows, held_skus=None, stamp="20261009_030000", requested_sku=None, limited=False, notes=None, zeroed_skus=None, elapsed=None, rejected_rows=None) -> list[dict]:
+def build_notices(*, dry_run, action, reason, sent_count, audit_rows, held_skus=None, stamp="20261009_030000", requested_sku=None, limited=False, notes=None, zeroed_skus=None, elapsed=None, rejected_rows=None, profile: dict = AMAZON) -> list[dict]:
     """更新CSV、急減CSV、定番在庫以外で0にしたCSVを別投稿にする。失敗のときは文章だけ。
 
     notes は、出品レポートか API 一覧の片方が使えなかった理由など。最初の投稿に書き足す。
@@ -91,15 +104,17 @@ def build_notices(*, dry_run, action, reason, sent_count, audit_rows, held_skus=
             sent_count=sent_count,
             audit_rows=audit_rows,
             stamp=stamp,
+            profile=profile,
         )
         return [] if failed is None else [with_elapsed(failed, elapsed)]
+    key = profile["sku"]
     rows = list(audit_rows)
-    drops = [row for row in rows if row.get("出品者SKU") in set(held_skus or ())]
-    zeros = [row for row in zeroed_rows(rows) if row.get("出品者SKU") in set(zeroed_skus or ())]
+    drops = [row for row in rows if row.get(key) in set(held_skus or ())]
+    zeros = [row for row in zeroed_rows(rows) if row.get(key) in set(zeroed_skus or ())]
     if requested_sku:
-        rows = [row for row in rows if row.get("出品者SKU") == requested_sku]
-        drops = [row for row in drops if row.get("出品者SKU") == requested_sku]
-        zeros = [row for row in zeros if row.get("出品者SKU") == requested_sku]
+        rows = [row for row in rows if row.get(key) == requested_sku]
+        drops = [row for row in drops if row.get(key) == requested_sku]
+        zeros = [row for row in zeros if row.get(key) == requested_sku]
     notices = []
     updated = build_notice(
         dry_run=False,
@@ -109,36 +124,42 @@ def build_notices(*, dry_run, action, reason, sent_count, audit_rows, held_skus=
         audit_rows=rows,
         stamp=stamp,
         limited=limited,
+        profile=profile,
     )
     if updated is not None:
         notices.append(updated)
-    held = _held_notice(drops, stamp)
+    held = _held_notice(drops, stamp, profile)
     if held is not None:
         notices.append(held)
-    zeroed = _list_notice(zeros, f"定番在庫以外の商品で、Amazon の在庫を 0 にしたSKUは {len(zeros)} 件です。", f"amazon_zeroed_{stamp}.csv")
+    zeroed = _list_notice(
+        zeros,
+        f"定番在庫以外の商品で、{profile['mall']} の在庫を 0 にしたSKUは {len(zeros)} 件です。",
+        f"{profile['prefix']}_zeroed_{stamp}.csv",
+        updated_columns(profile),
+    )
     if zeroed is not None:
         notices.append(zeroed)
     rejected = list(rejected_rows or [])
     if requested_sku:
-        rejected = [row for row in rejected if row.get("出品者SKU") == requested_sku]
+        rejected = [row for row in rejected if row.get(key) == requested_sku]
     refused = _list_notice(
         rejected,
-        f"Amazon が受け付けなかったSKUは {len(rejected)} 件です。理由は CSV の「理由」の列にあります。",
-        f"amazon_rejected_{stamp}.csv",
-        REJECTED_COLUMNS,
+        f"{profile['mall']} が受け付けなかったSKUは {len(rejected)} 件です。理由は CSV の「理由」の列にあります。",
+        f"{profile['prefix']}_rejected_{stamp}.csv",
+        rejected_columns(profile),
     )
     if refused is not None:
         notices.append(refused)
     if not notices:
-        notices.append({"message": "夜間在庫更新が完了しました。更新 0 件。", "csv": None, "filename": None})
+        notices.append({"message": f"{profile['title']}が完了しました。更新 0 件。", "csv": None, "filename": None})
     if notes:
         notices[0]["message"] += " " + " ".join(notes)
     with_elapsed(notices[0], elapsed)
     return notices
 
 
-def _held_notice(rows: list[dict], stamp: str) -> dict | None:
-    return _list_notice(rows, f"急減のため送らなかったSKUは {len(rows)} 件です。", f"amazon_held_{stamp}.csv")
+def _held_notice(rows: list[dict], stamp: str, profile: dict = AMAZON) -> dict | None:
+    return _list_notice(rows, f"急減のため送らなかったSKUは {len(rows)} 件です。", f"{profile['prefix']}_held_{stamp}.csv", updated_columns(profile))
 
 
 def _list_notice(rows: list[dict], message: str, filename: str, columns: list[str] = UPDATED_COLUMNS) -> dict | None:

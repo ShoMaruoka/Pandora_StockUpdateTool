@@ -5,6 +5,8 @@
     py -3 tools/build_exe.py logiless_mall_import   dist/logiless_mall_import.exe（注残取込 ロジレス_mall）
     py -3 tools/build_exe.py wholesale_alert        dist/wholesale_alert.exe（卸在庫・緊急発注チェック）
     py -3 tools/build_exe.py logiless_token_check   dist/logiless_token_check.exe（ロジレスのトークンの期限監視）
+    py -3 tools/build_exe.py cart_watch             dist/cart_watch.exe（カート喪失・利益判定の深夜の取得）
+    py -3 tools/build_exe.py nightly_mercari        dist/nightly_mercari.exe（メルカリ在庫更新）
 
 ビルドの前にテストを流し、失敗したら exe は作らない。
 """
@@ -73,14 +75,37 @@ ALERT_HIDDEN = (
     "wholesale_stock",
     "pyodbc",
 )
+# カート喪失・利益判定の深夜の取得で、関数の中で読み込むモジュール（ログは wholesale_alert の仕組みを使う）。
+CART_HIDDEN = (
+    "amazon_listings",
+    "amazon_report",
+    "notify_chatwork",
+    "wholesale_alert",
+)
 # ロジレスのトークンの期限監視で、関数の中で読み込むモジュール。
 TOKEN_HIDDEN = ("notify_chatwork",)
+# メルカリ在庫更新で、関数の中で読み込むモジュール（在庫の取得は夜間在庫更新と同じ）。
+MERCARI_HIDDEN = (
+    "business_day",
+    "item_master",
+    "logiless_api",
+    "logiless_stock",
+    "mercari_products",
+    "mercari_shops",
+    "notify_chatwork",
+    "quote_stock",
+    "wholesale_stock",
+    "jpholiday",
+    "pyodbc",
+)
 TARGETS = {
     "nightly_amazon": {"script": "nightly_amazon.py", "hidden": HIDDEN},
     "amazon_ship_confirm": {"script": "amazon_ship_confirm.py", "hidden": SHIP_HIDDEN},
     "logiless_mall_import": {"script": "logiless_mall_import.py", "hidden": MALL_HIDDEN},
     "wholesale_alert": {"script": "wholesale_alert.py", "hidden": ALERT_HIDDEN},
     "logiless_token_check": {"script": "logiless_token_check.py", "hidden": TOKEN_HIDDEN},
+    "cart_watch": {"script": "cart_watch.py", "hidden": CART_HIDDEN},
+    "nightly_mercari": {"script": "nightly_mercari.py", "hidden": MERCARI_HIDDEN},
 }
 DEFAULT = "nightly_amazon"
 REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")

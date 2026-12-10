@@ -1,3 +1,4 @@
 {
-  "EC_INVENTORY_DIR": "C:\\Users\\YOUR_USER\\.ec_inventory"
+  "EC_INVENTORY_DIR": "C:\\Users\\YOUR_USER\\.ec_inventory",
+  "MERCARI_SHOPS_ENV": "sandbox"
 }

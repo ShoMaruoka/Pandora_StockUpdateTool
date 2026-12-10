@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FIX）"))
 
 from nightly_amazon import run  # noqa: E402
+from notify_chatwork import MERCARI  # noqa: E402
 from notify_chatwork import FILE_LIMIT, build_notice, build_notices, format_elapsed, load_config, post_chatwork, zeroed_rows  # noqa: E402
 
 TOKEN = "secret-token-value"
@@ -380,6 +381,59 @@ def _two_skus() -> dict:
         },
         "fetch_quotes": lambda _numbers: {},
     }
+
+
+def mercari_rows() -> list[dict]:
+    def row(sku, before, after, send):
+        return {"商品管理コード": sku, "WebCD": sku[:6], "商品名": "品" + sku, "更新前数量": before, "更新後数量": after, "送るかどうか": send}
+
+    return [row("307679", "1", "2", "送る"), row("263860", "12", "0", "送らない"), row("111111", "3", "0", "送る")]
+
+
+def csv_header(notice: dict) -> list[str]:
+    return next(csv.reader(io.StringIO(notice["csv"].decode("utf-8-sig"))))
+
+
+class MercariNoticeTest(unittest.TestCase):
+    def test_updated_notice_uses_mercari_words(self) -> None:
+        notices = build_notices(
+            dry_run=False,
+            action="sent",
+            reason="",
+            sent_count=2,
+            audit_rows=mercari_rows(),
+            held_skus={"263860"},
+            stamp="20261210_160000",
+            zeroed_skus={"111111"},
+            rejected_rows=[dict(mercari_rows()[0], 理由="NOT_FOUND x")],
+            profile=MERCARI,
+        )
+        updated, held, zeroed, rejected = notices
+        self.assertTrue(updated["message"].startswith("メルカリ在庫更新が完了しました。更新 2 件。"))
+        self.assertEqual(updated["filename"], "mercari_updated_20261210_160000.csv")
+        self.assertEqual(csv_header(updated), ["商品管理コード", "WebCD", "商品名", "更新前数量", "更新後数量"])
+        self.assertEqual(held["filename"], "mercari_held_20261210_160000.csv")
+        self.assertIn("263860", held["csv"].decode("utf-8-sig"))
+        self.assertIn("メルカリ の在庫を 0 にした", zeroed["message"])
+        self.assertEqual(zeroed["filename"], "mercari_zeroed_20261210_160000.csv")
+        self.assertIn("メルカリ が受け付けなかった", rejected["message"])
+        self.assertEqual(csv_header(rejected)[-1], "理由")
+        for notice in notices:
+            self.assertNotIn("Amazon", notice["message"])
+            self.assertNotIn("出品者SKU", notice["csv"].decode("utf-8-sig"))
+
+    def test_failed_and_zero_notices(self) -> None:
+        failed = build_notices(dry_run=False, action="failed", reason="x", sent_count=0, audit_rows=[], profile=MERCARI)
+        self.assertTrue(failed[0]["message"].startswith("メルカリ在庫更新が失敗しました。"))
+        nothing = build_notices(dry_run=False, action="sent", reason="", sent_count=0, audit_rows=[], profile=MERCARI)
+        self.assertEqual(nothing[0]["message"], "メルカリ在庫更新が完了しました。更新 0 件。")
+
+    def test_requested_sku_filters_by_mercari_column(self) -> None:
+        notices = build_notices(
+            dry_run=False, action="sent", reason="", sent_count=1, audit_rows=mercari_rows(), requested_sku="307679", limited=True, profile=MERCARI
+        )
+        self.assertEqual(len(notices), 1)
+        self.assertIn("更新 1 件", notices[0]["message"])
 
 
 if __name__ == "__main__":

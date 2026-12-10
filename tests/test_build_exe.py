@@ -82,6 +82,18 @@ class TargetsTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
+    def test_cart_watch_exe(self) -> None:
+        import importlib.util
+
+        command = build_exe.pyinstaller_command("cart_watch")
+        self.assertTrue(command[-1].endswith("cart_watch.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        for module in ("amazon_listings", "amazon_report", "notify_chatwork", "wholesale_alert"):
+            self.assertIn(module, hidden)
+        for name in build_exe.CART_HIDDEN:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
     def test_logiless_token_check_exe(self) -> None:
         import importlib.util
 
@@ -90,6 +102,18 @@ class TargetsTest(unittest.TestCase):
         hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
         self.assertIn("notify_chatwork", hidden)  # main の中で読み込む
         for name in build_exe.TOKEN_HIDDEN:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
+    def test_nightly_mercari_exe(self) -> None:
+        import importlib.util
+
+        command = build_exe.pyinstaller_command("nightly_mercari")
+        self.assertTrue(command[-1].endswith("nightly_mercari.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        for module in ("mercari_shops", "mercari_products", "wholesale_stock", "logiless_stock", "quote_stock", "item_master", "business_day", "notify_chatwork", "jpholiday", "pyodbc"):
+            self.assertIn(module, hidden)
+        for name in build_exe.MERCARI_HIDDEN:
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
