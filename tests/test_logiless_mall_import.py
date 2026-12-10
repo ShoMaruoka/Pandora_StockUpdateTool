@@ -714,6 +714,46 @@ class SpReportTest(unittest.TestCase):
             )
             self.assertEqual(len(result.sp_report.successes), 2)
 
+    def run_with_check(self, check_warehouses, import_csv=lambda path: parse_sp_results(CONSOLE_SAMPLE)):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "in").mkdir()
+            return run(
+                now=NOW, since=datetime(2026, 12, 3, 12, 0), until=datetime(2026, 12, 3, 12, 14), input_dir=base / "in",
+                fetch_orders=lambda s, u: [sample_order(code="new-1")], read_states=lambda codes: {}, state={},
+                import_csv=import_csv, archive_dir=base / "archive", check_warehouses=check_warehouses,
+            )
+
+    def test_nekopos_warehouse_warnings_join_the_report(self) -> None:
+        # ネコポスなのに横浜倉庫・大阪第１倉庫以外に引き当てた明細は、取込結果の警告に載せる（2026-12-10 担当者の要望）
+        asked = []
+
+        def check(successes):
+            asked.append([row["受注番号"] for row in successes])
+            return [{"区分": "ネコポス倉庫", "受注番号": "200885820", "注文番号": "210619-20261204-0514723977",
+                     "明細番号": "1", "WebCD": "312378", "内容": "ネコポスの受注が 東日本配送センター（150）に 1 個引き当てています"}]
+
+        result = self.run_with_check(check)
+        self.assertEqual(asked, [["200885820", "200885850"]])  # この回で作られた受注だけ
+        self.assertEqual(len(result.sp_report.warnings), 4)
+        self.assertEqual(result.sp_report.warnings[-1]["区分"], "ネコポス倉庫")
+        self.assertIn("ネコポス倉庫 / 200885820", build_import_report(result)["message"])
+
+    def test_nekopos_check_failure_does_not_fail_the_run(self) -> None:
+        def check(successes):
+            raise RuntimeError("接続が切れました")
+
+        result = self.run_with_check(check)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.sp_report.warnings[-1]["区分"], "ネコポス倉庫")
+        self.assertIn("確かめられませんでした", result.sp_report.warnings[-1]["内容"])
+
+    def test_nekopos_check_is_skipped_without_created_orders(self) -> None:
+        asked = []
+        self.run_with_check(lambda successes: asked.append(1) or [], import_csv=lambda path: parse_sp_results(""))
+        self.run_with_check(lambda successes: asked.append(1) or [], import_csv=None)  # dry-run
+        self.assertEqual(asked, [])
+
     def test_console_importer_returns_the_report(self) -> None:
         def runner(command, **kwargs):
             return subprocess.CompletedProcess(command, 0, CONSOLE_SAMPLE.encode("cp932"), b"")
