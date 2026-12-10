@@ -143,7 +143,7 @@
 - レート制限: ショップ単位で **1 時間 10,000 ポイント**、1 リクエスト最大 2,000。超過は HTTP 400 `TOO_MANY_REQUESTS`。ヘッダー `X-Ratelimit-Remaining` 等で残りが分かる。
   - 実測（2026-12-07・12-09）: 在庫更新は 20 SKU で 2 ポイント。商品一覧は 1＋2×件数（200 件で 401）。注文一覧は 件数＋1（最大 100 件）。
 - Webhook あり（`order_transaction_created` / `paid` / `canceled` など）。ただし受け口のサーバーが要るため、当面は使わずポーリングで足りる。
-- **予定されている破壊的変更**: カート機能（複数商品の注文）導入で既存 API に破壊的変更が入る予定（別 PDF。未読）。出荷通知を作る前に読んでおく。
+- **予定されている破壊的変更**: カート機能（複数商品の注文）の導入に伴い、旧 API 群（`order`／`orders`、`completeOrder`、`updateShippingTrackingCode`、`cancelOrder`、`addTransactionMessage`、webhook `order_*` など）が **2026 年 12 月末〜2027 年初頭に廃止**される予定（資料「カート機能導入に伴うAPIへの影響」2026-08-17 更新版、2026-12-10 に読んだ）。出荷通知は新 API 群（`orderTransaction(s)`・`orderShippings`・`createOrderShipping`・`updateOrderShippingTrackingCode`・`completeOrderShipping`）だけで作る。`createOrderShipping` の `idempotencyKey` は必須で、同じキーで内容を変えると `FAILED_PRECONDITION`。1 つの荷物には同じ配送方法の商品しか入れられない。商品・在庫の API は注文管理ではないので影響しない。詳細は `docs/メルカリ出荷通知_仕様.md`。
 - サンドボックスは API 専用（管理画面なし）。テスト注文は `debugCreateOrderTransaction` で作れる。メルカリ便・コンビニ払い等は使えない。
 
 ## 4. 社内の今の仕組みとのつながり

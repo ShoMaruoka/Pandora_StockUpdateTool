@@ -7,6 +7,7 @@
     py -3 tools/build_exe.py logiless_token_check   dist/logiless_token_check.exe（ロジレスのトークンの期限監視）
     py -3 tools/build_exe.py cart_watch             dist/cart_watch.exe（カート喪失・利益判定の深夜の取得）
     py -3 tools/build_exe.py nightly_mercari        dist/nightly_mercari.exe（メルカリ在庫更新）
+    py -3 tools/build_exe.py mercari_ship_confirm   dist/mercari_ship_confirm.exe（メルカリ出荷通知）
 
 ビルドの前にテストを流し、失敗したら exe は作らない。
 """
@@ -105,6 +106,18 @@ MERCARI_HIDDEN = (
     "jpholiday",
     "pyodbc",
 )
+# メルカリ出荷通知で、関数の中で読み込むモジュール。
+MERCARI_SHIP_HIDDEN = (
+    "mercari_orders",
+    "mercari_ship_notify",
+    "mercari_ship_source",
+    "mercari_shops",
+    "notify_chatwork",
+    "ship_notify",
+    "ship_source",
+    "wholesale_stock",
+    "pyodbc",
+)
 TARGETS = {
     "nightly_amazon": {"script": "nightly_amazon.py", "hidden": HIDDEN},
     "amazon_ship_confirm": {"script": "amazon_ship_confirm.py", "hidden": SHIP_HIDDEN},
@@ -113,6 +126,7 @@ TARGETS = {
     "logiless_token_check": {"script": "logiless_token_check.py", "hidden": TOKEN_HIDDEN},
     "cart_watch": {"script": "cart_watch.py", "hidden": CART_HIDDEN},
     "nightly_mercari": {"script": "nightly_mercari.py", "hidden": MERCARI_HIDDEN},
+    "mercari_ship_confirm": {"script": "mercari_ship_confirm.py", "hidden": MERCARI_SHIP_HIDDEN},
 }
 DEFAULT = "nightly_amazon"
 REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")

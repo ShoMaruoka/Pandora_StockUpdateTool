@@ -122,6 +122,18 @@ class TargetsTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
+    def test_mercari_ship_confirm_exe(self) -> None:
+        import importlib.util
+
+        command = build_exe.pyinstaller_command("mercari_ship_confirm")
+        self.assertTrue(command[-1].endswith("mercari_ship_confirm.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        for module in ("mercari_orders", "mercari_ship_source", "mercari_ship_notify", "mercari_shops", "ship_source", "notify_chatwork", "pyodbc"):
+            self.assertIn(module, hidden)
+        for name in build_exe.MERCARI_SHIP_HIDDEN:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
     def test_unknown_name_is_refused(self) -> None:
         self.assertEqual(build_exe.main(["unknown_tool"]), 1)
 

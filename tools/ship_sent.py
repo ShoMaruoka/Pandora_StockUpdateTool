@@ -68,15 +68,19 @@ def make_record(row: dict, amazon_order_id: str | None, *, state: str, sent_at: 
     }
 
 
-def append_record(path: Path, record: dict) -> None:
-    """1行ずつ追記する。途中で止まっても、それまでの分が残る。"""
+def append_record(path: Path, record: dict, columns: list[str] | None = None) -> None:
+    """1行ずつ追記する。途中で止まっても、それまでの分が残る。
+
+    columns を省くと Amazon 出荷通知の列で書く（メルカリ出荷通知は自分の列を渡す）。
+    """
+    columns = SENT_COLUMNS if columns is None else columns
     new = not path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8-sig" if new else "utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SENT_COLUMNS, extrasaction="ignore")
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         if new:
             writer.writeheader()
-        writer.writerow({column: record.get(column, "") for column in SENT_COLUMNS})
+        writer.writerow({column: record.get(column, "") for column in columns})
 
 
 def load_records(path: Path) -> list[dict]:
@@ -86,8 +90,11 @@ def load_records(path: Path) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
-def select_targets(rows: list[dict], records: list[dict]) -> Selection:
-    """記録と照らして、今回判定する行と、送った後に変わった行を分ける。"""
+def select_targets(rows: list[dict], records: list[dict], finished=FINISHED_STATES) -> Selection:
+    """記録と照らして、今回判定する行と、送った後に変わった行を分ける。
+
+    finished は、次の回から送らない状態（省くと Amazon 出荷通知の状態）。
+    """
     latest = _latest(records)
     sent = {}
     for record in records:
@@ -105,7 +112,7 @@ def select_targets(rows: list[dict], records: list[dict]) -> Selection:
         elif last["状態"] in (STATE_SENT, STATE_CHANGED):
             if differs(row, last):
                 selection.changed.append((row, sent.get(key, last)))
-        elif last["状態"] not in FINISHED_STATES:
+        elif last["状態"] not in finished:
             selection.targets.append(row)  # 知らない状態は、もう一度判定する
     return selection
 

@@ -86,6 +86,28 @@ class FileTest(unittest.TestCase):
         self.assertEqual(records[1]["理由"], "400 InvalidInput")
 
 
+class OtherColumnsTest(unittest.TestCase):
+    """メルカリ出荷通知が、自分の列と終わった状態を渡して使う。"""
+
+    def test_append_with_given_columns(self):
+        columns = ["T940_ID", "メルカリ注文番号", "荷物ID", "状態"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sent.csv"
+            append_record(path, {"T940_ID": "7", "メルカリ注文番号": "2Jaah869Js", "荷物ID": "S1", "状態": "荷物を作った", "余り": "x"}, columns)
+            header = path.read_text(encoding="utf-8-sig").splitlines()[0]
+            records = load_records(path)
+        self.assertEqual(header.split(","), columns)
+        self.assertEqual(records[0]["荷物ID"], "S1")
+        self.assertNotIn("余り", records[0])
+
+    def test_finished_states_can_be_given(self):
+        rows = [row(id=1), row(id=2), row(id=3)]
+        records = [{"T940_ID": "1", "状態": "メルカリ側で発送済み"}, {"T940_ID": "2", "状態": "荷物を作った"},
+                   {"T940_ID": "3", "状態": STATE_CANCELLED}]
+        selection = select_targets(rows, records, finished=frozenset({"メルカリ側で発送済み", STATE_CANCELLED}))
+        self.assertEqual([r["id"] for r in selection.targets], [2])
+
+
 class SelectTargetsTest(unittest.TestCase):
     def test_new_rows_are_targets(self):
         selection = select_targets([row(id=1), row(id=2)], [])
