@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+import sqlite3
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -183,6 +185,94 @@ class Morning(unittest.TestCase):
         cart = self.run_day(DAY2)
         self.assertEqual(cart["counts"]["new"], 1)
         self.assertEqual(len(cs.load_open_cases(self.db)), 1)
+
+    # ---- 休業日の観測を 1 日ずつたどる（2026-12-11 の不具合: 朝の判定は営業日だけなので、土日に失った商品が案件にならなかった）
+    FRI, SAT, SUN, MON, TUE, WED = "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16"
+
+    def friday_won(self):
+        save(self.db, self.FRI, {"A": state("WON"), "B": state("WON")}, self.listings)
+        self.run_day(self.FRI)
+
+    def test_loss_on_holiday_is_new_on_monday(self):
+        self.friday_won()
+        save(self.db, self.SAT, {"A": state("LOST"), "B": state("WON")}, self.listings)  # 朝の判定は動かない
+        save(self.db, self.SUN, {"A": state("LOST"), "B": state("WON")}, self.listings)
+        save(self.db, self.MON, {"A": state("LOST"), "B": state("LOST")}, self.listings)
+        cart = self.run_day(self.MON)
+        self.assertEqual((cart["counts"]["new"], cart["counts"]["continued"]), (2, 0))
+        rows = {r["sku"]: r for r in cart["rows"]}
+        self.assertEqual(rows["100"]["firstSeen"][:10], self.SAT)  # 喪失を確認した観測日
+        self.assertEqual(rows["100"]["lastWon"], self.FRI)
+        self.assertEqual(rows["200"]["firstSeen"][:10], self.MON)
+        self.assertTrue(all(r["isNew"] for r in cart["rows"]))
+        self.assertIn("新規 2", message(cart))
+        # 次の営業日は継続
+        save(self.db, self.TUE, {"A": state("LOST"), "B": state("LOST")}, self.listings)
+        cart = self.run_day(self.TUE)
+        self.assertEqual((cart["counts"]["new"], cart["counts"]["continued"]), (0, 2))
+
+    def test_lost_and_won_back_during_holiday(self):
+        self.friday_won()
+        save(self.db, self.SAT, {"A": state("LOST")}, self.listings)
+        save(self.db, self.SUN, {"A": state("WON")}, self.listings)
+        save(self.db, self.MON, {"A": state("WON")}, self.listings)
+        cart = self.run_day(self.MON)
+        self.assertEqual(cart["rows"], [])
+        self.assertEqual(cart["counts"]["resolved"], 1)
+        self.assertEqual(cs.load_open_cases(self.db), {})
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT first_seen, resolved_at FROM cart_loss_case").fetchall(),
+                             [(self.SAT + "T02:00:00+09:00", self.SUN + "T02:00:00+09:00")])
+
+    def test_rerun_after_holiday_does_not_double(self):
+        self.friday_won()
+        save(self.db, self.SAT, {"A": state("LOST")}, self.listings)
+        save(self.db, self.SUN, {"A": state("WON")}, self.listings)
+        save(self.db, self.MON, {"A": state("LOST")}, self.listings)
+        first = self.run_day(self.MON)
+        again = self.run_day(self.MON)  # 同じ日の再実行（--force）
+        self.assertEqual((first["counts"], again["counts"]), (first["counts"], first["counts"]))
+        self.assertEqual(again["counts"]["new"], 1)
+        self.assertEqual(again["counts"]["resolved"], 1)  # 土曜の案件は日曜に解消、月曜にまた喪失
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cart_loss_case").fetchone(), (2,))
+
+    def test_day_without_morning_run_is_caught_next_morning(self):
+        self.friday_won()
+        save(self.db, self.MON, {"A": state("WON")}, self.listings)
+        self.run_day(self.MON)
+        save(self.db, self.TUE, {"A": state("LOST")}, self.listings)  # 火曜の朝の処理が失敗して動かなかった
+        save(self.db, self.WED, {"A": state("LOST")}, self.listings)
+        cart = self.run_day(self.WED)
+        self.assertEqual(cart["counts"]["new"], 1)
+        self.assertEqual(cart["rows"][0]["firstSeen"][:10], self.TUE)
+
+    def test_failed_night_during_holiday_is_skipped(self):
+        self.friday_won()
+        cs.save_failure(self.db, started_at=self.SAT + "T02:00:00+09:00", finished_at=self.SAT + "T02:01:00+09:00",
+                        obs_date=self.SAT, error="出品レポートを取れませんでした")
+        save(self.db, self.SUN, {"A": state("LOST")}, self.listings)
+        save(self.db, self.MON, {"A": state("LOST")}, self.listings)
+        cart = self.run_day(self.MON)
+        self.assertEqual(cart["counts"]["new"], 1)
+        self.assertEqual(cart["rows"][0]["firstSeen"][:10], self.SUN)
+
+    def test_first_morning_after_old_exe(self):
+        """前の exe（たどった日を残さない）が金曜の朝に動いていても、月曜に土日をたどる。"""
+        save(self.db, self.THU, {"A": state("WON")}, self.listings)
+        save(self.db, self.FRI, {"A": state("LOST")}, self.listings)
+        self.run_day(self.FRI)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DELETE FROM cart_judge_run")
+            conn.execute("UPDATE cart_loss_case SET first_seen = ?", (self.FRI + "T07:30:00+09:00",))  # 前の exe は朝の時刻
+        save(self.db, self.SAT, {"A": state("LOST"), "B": state("WON")}, self.listings)
+        save(self.db, self.SUN, {"A": state("LOST"), "B": state("LOST")}, self.listings)
+        save(self.db, self.MON, {"A": state("LOST"), "B": state("LOST")}, self.listings)
+        cart = self.run_day(self.MON)
+        self.assertEqual((cart["counts"]["new"], cart["counts"]["continued"]), (1, 1))  # B は日曜の喪失で新規、A は金曜から継続
+        self.assertEqual({r["sku"]: r["isNew"] for r in cart["rows"]}["200"], True)
+
+    THU = "2026-12-10"
 
     def test_dry_run_does_not_save_cases(self):
         save(self.db, DAY1, {"A": state("WON")}, self.listings)

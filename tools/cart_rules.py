@@ -114,9 +114,20 @@ def update_cases(
     return open_cases, resolved
 
 
-def count_cases(cases: dict[str, dict], today: date) -> dict[str, int]:
-    """未解決の案件の件数。新規は今日初めて確認したもの（同日の再実行でも増えない）。"""
-    new = sum(1 for case in cases.values() if case["first_seen"].date() == today)
+def is_new(case: dict, today: date, since: str | None = None) -> bool:
+    """新規か。since（前回の朝にたどり終えた観測日）があれば、それより後の観測で失ったもの。
+    無ければ今日初めて確認したもの。どちらも同日の再実行では変わらない。"""
+    first = case["first_seen"]
+    if not isinstance(first, datetime):
+        return False
+    if since:
+        return first.date().isoformat() > since
+    return first.date() == today
+
+
+def count_cases(cases: dict[str, dict], today: date, since: str | None = None) -> dict[str, int]:
+    """未解決の案件の件数（新規の決め方は is_new）。"""
+    new = sum(1 for case in cases.values() if is_new(case, today, since))
     stale = sum(1 for case in cases.values() if case.get("stale"))
     return {"new": new, "continued": len(cases) - new, "stale": stale}
 

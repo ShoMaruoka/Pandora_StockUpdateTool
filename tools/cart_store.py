@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS cart_snapshot (
     other_share TEXT, seller_id TEXT, price TEXT, shipping TEXT, points TEXT, fulfillment TEXT, share TEXT, error TEXT,
     PRIMARY KEY (obs_date, asin)
 );
+CREATE TABLE IF NOT EXISTS cart_judge_run (
+    run_date TEXT PRIMARY KEY, through TEXT NOT NULL, judged_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cart_loss_case (
     case_id INTEGER PRIMARY KEY AUTOINCREMENT, asin TEXT NOT NULL,
     first_seen TEXT NOT NULL, last_won TEXT, last_seen TEXT NOT NULL, state TEXT NOT NULL,
@@ -128,6 +131,7 @@ def _prune(conn, today: str) -> None:
     for table in ("listing_snapshot", "cart_snapshot", "fee_estimate", "cart_run"):
         conn.execute(f"DELETE FROM {table} WHERE obs_date < ?", (limit,))
     conn.execute("DELETE FROM profit_result WHERE run_date < ?", (limit,))
+    conn.execute("DELETE FROM cart_judge_run WHERE run_date < ?", (limit,))
     conn.execute("DELETE FROM cart_loss_case WHERE resolved_at IS NOT NULL AND resolved_at < ?", (limit,))
 
 
@@ -157,9 +161,15 @@ def load_open_cases(path: Path) -> dict[str, dict]:
     }
 
 
-def save_cases(path: Path, *, today: str, open_cases: dict[str, dict], resolved: list[dict], results: list[dict]) -> None:
-    """朝の判定の結果を 1 トランザクションで保存する。同じ日の再実行では、その日の利益の結果を置き換える。"""
+def save_cases(path: Path, *, today: str, open_cases: dict[str, dict], resolved: list[dict], results: list[dict],
+               through: str | None = None, judged_at: str | None = None) -> None:
+    """朝の判定の結果を 1 トランザクションで保存する。同じ日の再実行では、その日の利益の結果を置き換える。
+
+    through は、この朝にたどり終えた観測日（次の朝はこの日から続きをたどる）。
+    """
     with closing(open_db(path)) as conn, conn:
+        if through:
+            conn.execute("INSERT OR REPLACE INTO cart_judge_run VALUES (?,?,?)", (today, through, judged_at or today))
         for case in [*open_cases.values(), *resolved]:
             values = (_stamp(case["first_seen"]), _stamp(case.get("last_won")), _stamp(case["last_seen"]),
                       case["state"], int(bool(case.get("stale"))), _stamp(case.get("resolved_at")))
@@ -180,6 +190,55 @@ def save_cases(path: Path, *, today: str, open_cases: dict[str, dict], resolved:
             [(today, row["sku"], row["asin"], row["judge"], json.dumps(row, ensure_ascii=False)) for row in results],
         )
         _prune(conn, today)
+
+
+def judged_through(path: Path, before: str | None = None) -> str | None:
+    """朝の判定がたどり終えた観測日（before を渡せば、その日より前の朝の分）。
+
+    たどった日を残す前の exe（2026-12-11 まで）が動いた朝は、その朝の日（利益の結果の日）を
+    たどり終えた日と見なす。前の exe はその朝の観測だけを見ていたため。
+    （利益の結果が 1 行も無い朝は分からないので、次の朝はその日の観測からになる）
+    """
+    if not path.exists():
+        return None
+    limit = before or "9999-12-31"
+    with closing(open_db(path)) as conn:
+        days = [
+            conn.execute("SELECT MAX(through) FROM cart_judge_run WHERE run_date < ?", (limit,)).fetchone()[0],
+            conn.execute("SELECT MAX(run_date) FROM profit_result WHERE run_date < ?", (limit,)).fetchone()[0],
+        ]
+    days = [d for d in days if d]
+    return max(days) if days else None
+
+
+def obs_days(path: Path, start: str, until: str) -> list[tuple[str, datetime]]:
+    """start〜until の、観測を保存できた日（失敗を除く）と、その観測を取り始めた時刻。古い順。"""
+    if not path.exists():
+        return []
+    with closing(open_db(path)) as conn:
+        rows = conn.execute(
+            "SELECT obs_date, started_at FROM cart_run WHERE obs_date BETWEEN ? AND ? AND status <> '失敗' ORDER BY obs_date, run_id",
+            (start, until),
+        ).fetchall()
+    latest = {day: at for day, at in rows}  # 同じ日に流し直したときは最後の回
+    return [(day, datetime.fromisoformat(latest[day])) for day in sorted(latest)]
+
+
+def load_states(path: Path, obs_date: str) -> dict[str, str]:
+    """観測日の ASIN ごとのカートの状態だけ（案件をたどる用）。"""
+    with closing(open_db(path)) as conn:
+        return dict(conn.execute("SELECT asin, state FROM cart_snapshot WHERE obs_date = ?", (obs_date,)).fetchall())
+
+
+def resolved_since(path: Path, since: str | None) -> set[int]:
+    """since より後の観測で解消した案件の ID（同じ日の再実行でも解消の数が変わらないように）。"""
+    if not path.exists():
+        return set()
+    with closing(open_db(path)) as conn:
+        rows = conn.execute(
+            "SELECT case_id FROM cart_loss_case WHERE resolved_at IS NOT NULL AND substr(resolved_at, 1, 10) > ?", (since or "",)
+        ).fetchall()
+    return {r[0] for r in rows}
 
 
 def latest_obs_date(path: Path, until: str) -> str | None:

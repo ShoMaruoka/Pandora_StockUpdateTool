@@ -9,14 +9,14 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import cart_store
 from cart_cost import read_costs
 from cart_profit import Settings, match_price, purchase_amount, shipping_cost, simulate
-from cart_rules import count_cases, update_cases
+from cart_rules import count_cases, is_new, update_cases
 
 JUDGES = ("変更可", "見送り", "赤字", "補充優先", "判定不可")
 
@@ -35,25 +35,44 @@ def _stamp(value):
 
 
 def load(db: Path, today: str) -> dict:
-    """夜の観測と、案件の判定に使う前回までの状態を読む。"""
+    """夜の観測と、案件の判定に使う前回までの状態を読む。
+
+    朝の判定は営業日だけだが、夜の観測は毎日ある。前の朝にたどり終えた観測日から今日までの観測を、
+    古い順に 1 日ずつたどる（休業日・朝の処理が動かなかった日に失った商品を取りこぼさないため。2026-12-11）。
+    たどり終えた日もたどり直す（同じ日の再実行と、夜の取得を流し直した日のため。同じ観測を 2 回当てても結果は変わらない）。
+    """
     watch = cart_store.load_watch(db, today)
     stale = watch is None
     if stale:
         day = cart_store.latest_obs_date(db, today)
         watch = cart_store.load_watch(db, day) if day else None
+    through = cart_store.judged_through(db)
+    start = through or cart_store.latest_obs_date(db, today)
+    days = cart_store.obs_days(db, start, today) if start and start <= today else []
     return {
         "watch": watch,
         "stale": stale,
         "last_run": cart_store.last_run(db),
-        "last_normal": cart_store.last_normal(db, today),
+        "days": [(day, at, cart_store.load_states(db, day)) for day, at in days],
+        "last_normal": cart_store.last_normal(db, days[0][0] if days else today),
         "open_cases": cart_store.load_open_cases(db),
+        "since": cart_store.judged_through(db, before=today),
+        "through": days[-1][0] if days else through,
     }
 
 
 def update(loaded: dict, now: datetime) -> tuple[dict, list]:
-    watch = loaded["watch"]
-    observed = {} if loaded["stale"] or watch is None else {a: s["state"] for a, s in watch["states"].items()}
-    return update_cases(loaded["open_cases"], loaded["last_normal"], observed, now)
+    """観測日を 1 日ずつたどって、案件を作る・続ける・解消する。今朝の観測が無ければ、最後に全案件を「情報更新不可」にする。"""
+    cases, resolved = loaded["open_cases"], []
+    normal = dict(loaded["last_normal"])
+    for day, at, states in loaded["days"]:
+        cases, done = update_cases(cases, normal, states, at)
+        resolved += done
+        normal.update({asin: {"state": state, "at": day} for asin, state in states.items() if state != "UNKNOWN"})
+    if loaded["stale"]:
+        cases, done = update_cases(cases, normal, {}, now)
+        resolved += done
+    return cases, resolved
 
 
 def case_listings(cases: dict, watch: dict | None) -> list[dict]:
@@ -99,7 +118,7 @@ def build_rows(cases: dict, loaded: dict, costs: dict, settings: Settings, today
             "name": listing.get("name"),
             "kind": cost.get("kind"),
             "code": cost.get("code"),
-            "isNew": case["first_seen"].date().isoformat() == today if isinstance(case["first_seen"], datetime) else False,
+            "isNew": is_new(case, date.fromisoformat(today), loaded.get("since")),
             "firstSeen": _stamp(case["first_seen"]),
             "lastWon": _stamp(case.get("last_won")),
             "state": state["state"],
@@ -136,8 +155,10 @@ def build_rows(cases: dict, loaded: dict, costs: dict, settings: Settings, today
 
 def summary(cases: dict, resolved: list, rows: list[dict], loaded: dict, settings: Settings, today: str) -> dict:
     watch, last_run = loaded["watch"], loaded["last_run"] or {}
-    counts = count_cases(cases, datetime.fromisoformat(today).date())
-    counts["resolved"] = len(resolved)
+    counts = count_cases(cases, date.fromisoformat(today), loaded.get("since"))
+    # 前の朝の後に解消した数。同じ日の再実行でも変わらないよう、保存済みの分と合わせる
+    ids = cart_store.resolved_since(loaded["db"], loaded.get("since")) if loaded.get("db") else set()
+    counts["resolved"] = len(ids | {c["case_id"] for c in resolved if c.get("case_id")}) + sum(1 for c in resolved if not c.get("case_id"))
     counts["judges"] = dict(Counter(row["judge"] for row in rows))
     states = Counter((s["state"] for s in watch["states"].values())) if watch else Counter()
     return {
@@ -155,12 +176,14 @@ def summary(cases: dict, resolved: list, rows: list[dict], loaded: dict, setting
 def morning(db: Path, cursor, *, today: str, now: datetime, settings: Settings, save: bool) -> dict:
     """朝の処理の全体。save=False（--dry-run）なら案件・結果を保存しない。"""
     loaded = load(db, today)
+    loaded["db"] = db
     cases, resolved = update(loaded, now)
     skus = [row["sku"] for row in case_listings(cases, loaded["watch"])]
     costs = read_costs(cursor, skus) if skus else {}
     rows = build_rows(cases, loaded, costs, settings, today)
     if save:
-        cart_store.save_cases(db, today=today, open_cases=cases, resolved=resolved, results=rows)
+        cart_store.save_cases(db, today=today, open_cases=cases, resolved=resolved, results=rows,
+                              through=loaded["through"], judged_at=now.isoformat(timespec="seconds"))
     return summary(cases, resolved, rows, loaded, settings, today)
 
 
