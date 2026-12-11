@@ -30,6 +30,8 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
   （2026-12-09 担当者の要望。ロジレスは Amazon をすべて佐川にする）。読めなければ佐川にして知らせる（amazon_ship_pattern）
 - 取り込んだ回は、作られた受注のうちネコポスを横浜倉庫（120）・大阪第１倉庫（400）以外に引き当てた明細を、
   取込結果の警告（区分「ネコポス倉庫」）に載せる（2026-12-10 担当者の要望。nekopos_warehouse）
+- 取り込んだ回の警告・エラーの行は、注残の警告一覧の SQLite にも残す（2026-12-11。order_warnings_store。
+  docs/注残警告一覧_仕様.md）。担当者が画面で消し込む。残せなくても取込は止めず、取込結果に 1 行足す
 
 設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
     LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
@@ -38,6 +40,9 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
                                    フォルダ（exe のフォルダか、その 1 つ上）を作業フォルダにして起動する
     LOGILESS_MALL_CONSOLE_CONFIG   Console に渡すバッチ設定。入力元は ロジレス_mall の 1 つだけにする
                                    （他のモールの取込フォルダを読ませない）。DB の認証情報があるのでサーバーにだけ置く
+任意:
+    ORDER_WARNINGS_DB              注残の警告一覧の SQLite。無ければ <exe のフォルダ>/data/order_warnings/order_warnings.db
+    ORDER_WARNINGS_URL             注残の警告一覧の画面の URL。あれば警告がある取込結果の最後に載せる
 
 通知: 認証フォルダの chatwork_logiless_mall.json（api_token と room_id）の部屋に送る。在庫更新とは別の部屋。
 --dry-run 以外では、このファイルが無ければ取り込まずに止まる。
@@ -85,6 +90,8 @@ WAITING_NOTIFY_AFTER = timedelta(days=8)  # 住所待ちの保留がこれだけ
 # 後に出荷待ちへ進み、基幹に入ってしまった: 503-4792137-3021453）
 WAITING_IMPORTABLE = ("WaitingForPayment", "WaitingForAllocation")
 EXTERNAL_WAREHOUSE_STATUS = "WaitingForShipment"
+ORDER_WARNINGS_DB = ROOT / "data" / "order_warnings" / "order_warnings.db"  # 注残の警告一覧（settings の ORDER_WARNINGS_DB で変えられる）
+SAVE_FAILED_CATEGORY = "一覧保存"
 
 
 @dataclass
@@ -140,12 +147,14 @@ def run(
     closed_day=None,
     ship_method=None,
     check_warehouses=None,
+    save_warnings=None,
 ) -> RunResult:
     """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path)・fetch_held(codes) は外から渡す（テストで差し替える）。
     import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。
     fetch_held(codes) は住所待ちで保留した受注を受注コードで読み直し、{受注コード: 受注} を返す（見つからない受注は入れない）。
     check_warehouses(successes) は、この回で作られた受注のうちネコポスを横浜倉庫・大阪第１倉庫以外に引き当てた明細を、
-    取込結果の警告の行にして返す（nekopos_warehouse.check）。"""
+    取込結果の警告の行にして返す（nekopos_warehouse.check）。
+    save_warnings(rows, csv_name, now) は取込結果の警告の行を注残の警告一覧に残す（order_warnings_store.save）。"""
     from logiless_order_csv import DOCUMENT_STATUS_NAMES, build_rows, encode_csv, write_atomic
     from logiless_tw230 import split_new
 
@@ -201,6 +210,7 @@ def run(
                 raise  # 位置を進めない。次の回が取り直し、行が入った受注は照合で外れる
             result.csv_path = move_to(result.csv_path, archive_dir / "done")
             add_warehouse_warnings(result.sp_report, check_warehouses)
+            store_warnings(result.sp_report, save_warnings, result.csv_path.name, now)
         for code in dict.fromkeys(row["受注コード"] for row in rows):
             placed[code] = {"placed_at": now.strftime(TIME_FORMAT), "notified": False}
 
@@ -232,6 +242,24 @@ def add_warehouse_warnings(report: "SpReport | None", check_warehouses) -> None:
         report.warnings.extend(check_warehouses(report.successes))
     except Exception as exc:  # noqa: BLE001 取込のあとなので、どんな失敗でも回は止めない
         report.warnings.append(failure_row(exc))
+
+
+def store_warnings(report: "SpReport | None", save_warnings, csv_name: str, now: datetime) -> None:
+    """取込結果の警告の行を、注残の警告一覧に残す（2026-12-11。docs/注残警告一覧_仕様.md）。
+    残せなくても取込は成功しているので止めず、そのことを取込結果に 1 行足す（Chatwork で分かるように）。"""
+    if report is None or save_warnings is None or not report.warnings:
+        return
+    try:
+        save_warnings(list(report.warnings), csv_name, now)
+    except Exception as exc:  # noqa: BLE001 取込のあとなので、どんな失敗でも回は止めない
+        report.warnings.append({
+            "区分": SAVE_FAILED_CATEGORY,
+            "受注番号": "",
+            "注文番号": "-",
+            "明細番号": "",
+            "WebCD": "",
+            "内容": f"注残の警告の一覧に保存できませんでした（{type(exc).__name__}: {str(exc)[:200]}）。この回の警告は一覧に載りません。",
+        })
 
 
 def apply_ship_pattern(order: dict, ship_method, result: RunResult) -> dict:
@@ -387,7 +415,7 @@ def parse_sp_results(output: str) -> SpReport:
     return report
 
 
-def build_import_report(result: RunResult) -> dict | None:
+def build_import_report(result: RunResult, list_url: str = "") -> dict | None:
     """取り込んだ回の結果を、GUI の画面と同じ中身で Chatwork に出す（CSV 付き）。"""
     report = result.sp_report
     if report is None:
@@ -397,7 +425,13 @@ def build_import_report(result: RunResult) -> dict | None:
     message = _report_message(title, report)
     if not report.successes and not report.warnings:
         message += "\nSO9610 の結果行が出力にありませんでした。ログの console の行を確認してください。"
+    message += _list_line(report, list_url)
     return {"message": message, "csv": report_csv(report), "filename": f"so9610_result_{Path(name).stem or 'run'}.csv"}
+
+
+def _list_line(report: SpReport, list_url: str) -> str:
+    """警告があれば、消し込みの画面の URL を最後に載せる（設定 ORDER_WARNINGS_URL があるときだけ）。"""
+    return f"\n\n警告の一覧（処理したら消し込み）: {list_url}" if (list_url and report.warnings) else ""
 
 
 def _report_message(title: str, report: SpReport) -> str:
@@ -426,7 +460,9 @@ def holding_reports(now: datetime, closed) -> bool:
     return now.time() < HOLD_UNTIL and closed(now.date() - timedelta(days=1))
 
 
-def route_report(state: dict, result: RunResult, now: datetime, *, holding: bool) -> tuple[dict | None, bool]:
+def route_report(
+    state: dict, result: RunResult, now: datetime, *, holding: bool, list_url: str = ""
+) -> tuple[dict | None, bool]:
     """今回の取込結果を、送る（通知を返す）か、ためる（state に足す）か決める。
     ためた分があって、ためる時間が終わっていれば、今回の分も足して 1 通にまとめる（2 つ目が True）。
     ためた分は、送れてから forget_held で消す。"""
@@ -444,15 +480,15 @@ def route_report(state: dict, result: RunResult, now: datetime, *, holding: bool
             state["held_reports"] = [*held, entry]
         return None, False
     if not held:
-        return build_import_report(result), False
-    return build_held_report([*held, *([entry] if entry else [])]), True
+        return build_import_report(result, list_url), False
+    return build_held_report([*held, *([entry] if entry else [])], list_url), True
 
 
 def forget_held(state: dict) -> None:
     state.pop("held_reports", None)
 
 
-def build_held_report(entries: list[dict]) -> dict:
+def build_held_report(entries: list[dict], list_url: str = "") -> dict:
     """ためた回の取込結果を 1 通にする。CSV は 1 回分の取込結果と同じ 6 列。"""
     report = SpReport(
         successes=[row for entry in entries for row in entry["successes"]],
@@ -467,6 +503,7 @@ def build_held_report(entries: list[dict]) -> dict:
     empty = sum(1 for entry in entries if not entry["successes"] and not entry["warnings"])
     if empty:
         message += f"\nSO9610 の結果行が出力に無かった回が {empty} 回あります。ログの console の行を確認してください。"
+    message += _list_line(report, list_url)
     return {"message": message, "csv": report_csv(report), "filename": f"so9610_result_held_{first:%Y%m%d_%H%M}-{last:%Y%m%d_%H%M}.csv"}
 
 
@@ -633,6 +670,13 @@ def load_settings(path: Path = SETTINGS_PATH) -> dict:
     return {name: str(data.get(key) or "").strip() for name, key in SETTING_KEYS.items()}
 
 
+def warning_settings(path: Path = SETTINGS_PATH) -> tuple[Path, str]:
+    """注残の警告一覧の SQLite と画面の URL（どちらも任意）。"""
+    data = json.loads(Path(path).read_text(encoding="utf-8")) if Path(path).exists() else {}
+    db = str(data.get("ORDER_WARNINGS_DB") or "").strip()
+    return (Path(db) if db else ORDER_WARNINGS_DB), str(data.get("ORDER_WARNINGS_URL") or "").strip()
+
+
 def resolve_import(settings: dict) -> tuple[Path, Path, Path, Path]:
     """本番の回に要るもの（取込フォルダ・Console・その設定・作業フォルダ）を確かめて返す。"""
     for name, key in SETTING_KEYS.items():
@@ -701,6 +745,7 @@ def _main(args: list[str], log) -> int:
     holding = False
     state: dict = {}
     loaded = False  # 状態ファイルを読めなかったときは書き戻さない（前回の続きの位置を消さない）
+    list_url = ""
     try:
         state = load_state(state_path)
         loaded = True
@@ -712,12 +757,17 @@ def _main(args: list[str], log) -> int:
             add_retry(state, retry, now)
             log.write(f"住所待ちの保留に足しました: {', '.join(retry)}")
         import_csv = None
+        save_warnings = None
         if dry_run:
             input_dir = OUTPUT_DIR / "preview" / f"{now:%Y%m%d_%H%M%S}"
         else:
             input_dir, exe, console_config, workdir = resolve_import(load_settings())
             chatwork_config()  # 通知先が無いまま取り込むと「手で受注を作って」が届かないので、先に止める
             import_csv = console_importer(exe, console_config, log, workdir)
+            warnings_db, list_url = warning_settings()
+            from order_warnings_store import save as save_order_warnings
+
+            save_warnings = lambda rows, csv_name, at: save_order_warnings(warnings_db, rows, csv_name, at)  # noqa: E731
             prune_archive(ARCHIVE_DIR, now)
 
         from logiless_api import api_get, load_store, refresh_access_token
@@ -749,6 +799,7 @@ def _main(args: list[str], log) -> int:
             closed_day=report_closed_checker(cursor, log),
             ship_method=amazon_ship_method(),
             check_warehouses=lambda successes: nekopos_check(cursor, successes),
+            save_warnings=save_warnings,
         )
     except (Exception, SystemExit) as exc:
         result = RunResult(status="failed", reason=_public_reason(exc))
@@ -762,7 +813,7 @@ def _main(args: list[str], log) -> int:
 
     log.write(_summary(result))
     notices = [{"message": text, "csv": None, "filename": None} for text in build_notices(result, state, now)]
-    report, released = route_report(state, result, now, holding=holding)
+    report, released = route_report(state, result, now, holding=holding, list_url=list_url)
     if holding and result.sp_report is not None:
         log.write(
             f"取込結果は休業日の分としてためました（{len(state.get('held_reports') or [])} 回分）。"

@@ -1,0 +1,486 @@
+using System.Globalization;
+using System.Reflection;
+using Microsoft.Data.Sqlite;
+
+namespace OrderWarnings.Api;
+
+/// <summary>画面に返すエラー。Status は HTTP のステータス、Message は画面にそのまま出す。</summary>
+public sealed class ApiException(int status, string message) : Exception(message)
+{
+    public int Status { get; } = status;
+}
+
+public sealed record UserDto(long Id, string Name, bool IsAdmin, bool Active);
+
+public sealed record WarningDto(
+    long Id, string ImportedAt, string CsvName, string Category, string OrderNo, string OrderRef, string LineNo,
+    string Webcd, string Content, string Status, long? ResolvedById, string? ResolvedBy, string? ResolvedAt, string? Memo);
+
+public sealed record WarningList(
+    IReadOnlyList<WarningDto> Items, bool Truncated, int OpenTotal, IReadOnlyDictionary<string, int> OpenByCategory);
+
+public sealed record AlreadyDone(long Id, string? By, string? At);
+
+public sealed record ResolveResult(IReadOnlyList<long> Resolved, IReadOnlyList<AlreadyDone> AlreadyDone, IReadOnlyList<long> NotFound);
+
+public sealed record ReopenResult(IReadOnlyList<long> Reopened, IReadOnlyList<long> AlreadyOpen, IReadOnlyList<long> NotFound);
+
+public sealed record EventDto(string Action, string? User, string At, string? Memo);
+
+/// <summary>
+/// 注残の警告一覧の SQLite（docs/注残警告一覧_仕様.md「保存」）。警告の行は注残取込が足し、ここは
+/// 消し込み（状態・処理者・履歴）とユーザーだけを書く。書き込みは BEGIN IMMEDIATE で 1 つずつ通す。
+/// </summary>
+public sealed class WarningStore
+{
+    public const int MaxNameLength = 30;
+    public const int MaxMemoLength = 200;
+    public const int MaxRows = 1000;
+    public const int MaxIds = 500;
+    public const string ActionResolve = "resolve";
+    public const string ActionReopen = "reopen";
+    private const string TimeFormat = "yyyy-MM-dd HH:mm:ss";
+
+    private readonly string _connectionString;
+    private readonly TimeProvider _time;
+    private readonly object _schemaLock = new();
+    private bool _schemaReady;
+
+    public WarningStore(string dbPath, TimeProvider time)
+    {
+        DbPath = dbPath;
+        _time = time;
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            DefaultTimeout = 5, // 注残取込が書いている間は待つ
+        }.ToString();
+    }
+
+    public string DbPath { get; }
+
+    /// <summary>設定の DbPath を絶対パスにする。無ければ起動を止める。</summary>
+    public static string ResolvePath(string? configured, string contentRoot)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            throw new InvalidOperationException("appsettings.json の OrderWarnings:DbPath がありません。注残の警告一覧の SQLite の場所を書いてください。");
+        }
+        return Path.GetFullPath(configured.Trim(), contentRoot);
+    }
+
+    public static string Schema { get; } = ReadSchema();
+
+    private static string ReadSchema()
+    {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("OrderWarnings.Api.schema.sql")
+            ?? throw new InvalidOperationException("schema.sql が埋め込まれていません。");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private SqliteConnection Open()
+    {
+        var folder = Path.GetDirectoryName(DbPath);
+        if (!string.IsNullOrEmpty(folder))
+        {
+            Directory.CreateDirectory(folder);
+        }
+        var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+        Execute(conn, null, "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+        if (!_schemaReady)
+        {
+            lock (_schemaLock)
+            {
+                if (!_schemaReady)
+                {
+                    Execute(conn, null, "PRAGMA journal_mode = WAL;");
+                    Execute(conn, null, Schema);
+                    _schemaReady = true;
+                }
+            }
+        }
+        return conn;
+    }
+
+    private string Now() => _time.GetLocalNow().ToString(TimeFormat, CultureInfo.InvariantCulture);
+
+    // ---- 動作確認 ----
+
+    /// <summary>DB を開けて、書き込みの鍵を取れるか（フォルダの権限が足りないと取れない）。</summary>
+    public (bool Open, bool Writable) Check()
+    {
+        try
+        {
+            using var conn = Open();
+            try
+            {
+                using var tx = conn.BeginTransaction(deferred: false);
+                tx.Rollback();
+                return (true, true);
+            }
+            catch (SqliteException)
+            {
+                return (true, false);
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException)
+        {
+            return (false, false);
+        }
+    }
+
+    // ---- ユーザー ----
+
+    public IReadOnlyList<UserDto> ListUsers(bool includeInactive, long? actorId)
+    {
+        using var conn = Open();
+        if (includeInactive)
+        {
+            RequireAdmin(conn, null, actorId ?? 0);
+        }
+        var sql = "SELECT id, name, is_admin, active FROM app_user"
+            + (includeInactive ? "" : " WHERE active = 1")
+            + " ORDER BY active DESC, name";
+        return Query(conn, null, sql, ReadUser);
+    }
+
+    public UserDto CreateUser(long actorId, string? name, bool isAdmin)
+    {
+        var clean = CleanName(name);
+        using var conn = Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+        RequireAdmin(conn, tx, actorId);
+        if (Scalar(conn, tx, "SELECT COUNT(*) FROM app_user WHERE name = $name", ("$name", clean)) > 0)
+        {
+            throw new ApiException(409, "同じ表示名のユーザーがいます。");
+        }
+        var id = Scalar(conn, tx,
+            "INSERT INTO app_user (name, is_admin, active, created_at) VALUES ($name, $admin, 1, $at); SELECT last_insert_rowid();",
+            ("$name", clean), ("$admin", isAdmin ? 1 : 0), ("$at", Now()));
+        tx.Commit();
+        return new UserDto(id, clean, isAdmin, true);
+    }
+
+    public UserDto SetActive(long actorId, long id, bool active)
+    {
+        using var conn = Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+        RequireAdmin(conn, tx, actorId);
+        var target = GetUser(conn, tx, id) ?? throw new ApiException(404, "ユーザーが見つかりません。");
+        if (!active && target.IsAdmin && target.Active && ActiveAdmins(conn, tx) <= 1)
+        {
+            throw new ApiException(409, "最後の管理者は無効にできません。先にほかのユーザーを管理者にしてください。");
+        }
+        Execute(conn, tx, "UPDATE app_user SET active = $active WHERE id = $id", ("$active", active ? 1 : 0), ("$id", id));
+        tx.Commit();
+        return target with { Active = active };
+    }
+
+    public UserDto SetAdmin(long actorId, long id, bool on)
+    {
+        using var conn = Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+        RequireAdmin(conn, tx, actorId);
+        var target = GetUser(conn, tx, id) ?? throw new ApiException(404, "ユーザーが見つかりません。");
+        if (!on && target.IsAdmin && target.Active && ActiveAdmins(conn, tx) <= 1)
+        {
+            throw new ApiException(409, "最後の管理者は外せません。先にほかのユーザーを管理者にしてください。");
+        }
+        Execute(conn, tx, "UPDATE app_user SET is_admin = $admin WHERE id = $id", ("$admin", on ? 1 : 0), ("$id", id));
+        tx.Commit();
+        return target with { IsAdmin = on };
+    }
+
+    /// <summary>サーバーでのコマンド（--add-admin）。いなければ作り、いれば管理者にして有効にする。</summary>
+    public UserDto AddAdmin(string? name)
+    {
+        var clean = CleanName(name);
+        using var conn = Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+        var existing = Query(conn, tx, "SELECT id, name, is_admin, active FROM app_user WHERE name = $name", ReadUser, ("$name", clean));
+        long id;
+        if (existing.Count > 0)
+        {
+            id = existing[0].Id;
+            Execute(conn, tx, "UPDATE app_user SET is_admin = 1, active = 1 WHERE id = $id", ("$id", id));
+        }
+        else
+        {
+            id = Scalar(conn, tx,
+                "INSERT INTO app_user (name, is_admin, active, created_at) VALUES ($name, 1, 1, $at); SELECT last_insert_rowid();",
+                ("$name", clean), ("$at", Now()));
+        }
+        tx.Commit();
+        return new UserDto(id, clean, true, true);
+    }
+
+    private static string CleanName(string? name)
+    {
+        var clean = (name ?? "").Trim();
+        if (clean.Length == 0 || clean.Length > MaxNameLength)
+        {
+            throw new ApiException(400, $"表示名は 1〜{MaxNameLength} 文字で入れてください。");
+        }
+        return clean;
+    }
+
+    private static UserDto ReadUser(SqliteDataReader r) =>
+        new(r.GetInt64(0), r.GetString(1), r.GetInt64(2) != 0, r.GetInt64(3) != 0);
+
+    private static UserDto? GetUser(SqliteConnection conn, SqliteTransaction? tx, long id) =>
+        Query(conn, tx, "SELECT id, name, is_admin, active FROM app_user WHERE id = $id", ReadUser, ("$id", id)).FirstOrDefault();
+
+    private static long ActiveAdmins(SqliteConnection conn, SqliteTransaction? tx) =>
+        Scalar(conn, tx, "SELECT COUNT(*) FROM app_user WHERE is_admin = 1 AND active = 1");
+
+    private static void RequireAdmin(SqliteConnection conn, SqliteTransaction? tx, long actorId)
+    {
+        var actor = GetUser(conn, tx, actorId);
+        if (actor is null || !actor.Active || !actor.IsAdmin)
+        {
+            throw new ApiException(403, "ユーザーの管理は管理者だけができます。");
+        }
+    }
+
+    private static UserDto RequireActiveUser(SqliteConnection conn, SqliteTransaction? tx, long userId)
+    {
+        var user = GetUser(conn, tx, userId);
+        if (user is null || !user.Active)
+        {
+            throw new ApiException(400, "ユーザーを選び直してください（見つからないか、無効になっています）。");
+        }
+        return user;
+    }
+
+    // ---- 警告 ----
+
+    public WarningList ListWarnings(string? status, string? category, string? q, string? from, string? to)
+    {
+        var where = new List<string>();
+        var args = new List<(string, object?)>();
+        switch ((status ?? "open").Trim())
+        {
+            case "open":
+            case "":
+                where.Add("w.status = 'open'");
+                break;
+            case "done":
+                where.Add("w.status = 'done'");
+                break;
+            case "all":
+                break;
+            default:
+                throw new ApiException(400, "status は open・done・all のどれかにしてください。");
+        }
+        if (!string.IsNullOrWhiteSpace(category))
+        {
+            where.Add("w.category = $category");
+            args.Add(("$category", category.Trim()));
+        }
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var like = "%" + q.Trim().Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
+            where.Add("(w.order_no LIKE $q ESCAPE '\\' OR w.order_ref LIKE $q ESCAPE '\\' OR w.webcd LIKE $q ESCAPE '\\')");
+            args.Add(("$q", like));
+        }
+        if (ParseDate(from, "from") is { } fromDate)
+        {
+            where.Add("w.imported_at >= $from");
+            args.Add(("$from", fromDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 00:00:00"));
+        }
+        if (ParseDate(to, "to") is { } toDate)
+        {
+            where.Add("w.imported_at < $to");
+            args.Add(("$to", toDate.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 00:00:00"));
+        }
+
+        using var conn = Open();
+        var sql = "SELECT w.id, w.imported_at, w.csv_name, w.category, w.order_no, w.order_ref, w.line_no, w.webcd, w.content, "
+            + "w.status, w.resolved_by, u.name, w.resolved_at, w.memo "
+            + "FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by"
+            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
+            + $" ORDER BY w.imported_at DESC, w.id DESC LIMIT {MaxRows + 1}";
+        var items = Query(conn, null, sql, r => new WarningDto(
+            r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6),
+            r.GetString(7), r.GetString(8), r.GetString(9),
+            r.IsDBNull(10) ? null : r.GetInt64(10), r.IsDBNull(11) ? null : r.GetString(11),
+            r.IsDBNull(12) ? null : r.GetString(12), r.IsDBNull(13) ? null : r.GetString(13)), args.ToArray());
+        var truncated = items.Count > MaxRows;
+        if (truncated)
+        {
+            items = items.Take(MaxRows).ToList();
+        }
+        var counts = Query(conn, null, "SELECT category, COUNT(*) FROM warning WHERE status = 'open' GROUP BY category ORDER BY category",
+            r => (Category: r.GetString(0), Count: r.GetInt32(1)));
+        return new WarningList(items, truncated, counts.Sum(c => c.Count), counts.ToDictionary(c => c.Category, c => c.Count));
+    }
+
+    private static DateOnly? ParseDate(string? value, string name)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        if (DateOnly.TryParseExact(value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+        {
+            return date;
+        }
+        throw new ApiException(400, $"{name} は YYYY-MM-DD で入れてください。");
+    }
+
+    public ResolveResult Resolve(IReadOnlyList<long>? ids, long userId, string? memo)
+    {
+        var list = CleanIds(ids);
+        var note = CleanMemo(memo);
+        using var conn = Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+        RequireActiveUser(conn, tx, userId);
+        var at = Now();
+        var resolved = new List<long>();
+        var already = new List<AlreadyDone>();
+        var notFound = new List<long>();
+        foreach (var id in list)
+        {
+            var changed = Execute(conn, tx,
+                "UPDATE warning SET status = 'done', resolved_by = $user, resolved_at = $at, memo = $memo WHERE id = $id AND status = 'open'",
+                ("$user", userId), ("$at", at), ("$memo", note), ("$id", id));
+            if (changed == 1)
+            {
+                AddEvent(conn, tx, id, ActionResolve, userId, at, note);
+                resolved.Add(id);
+                continue;
+            }
+            var row = Query(conn, tx,
+                "SELECT u.name, w.resolved_at FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by WHERE w.id = $id",
+                r => new AlreadyDone(id, r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)), ("$id", id));
+            if (row.Count == 0)
+            {
+                notFound.Add(id);
+            }
+            else
+            {
+                already.Add(row[0]); // 先に済みにした人の記録を残す
+            }
+        }
+        tx.Commit();
+        return new ResolveResult(resolved, already, notFound);
+    }
+
+    public ReopenResult Reopen(IReadOnlyList<long>? ids, long userId)
+    {
+        var list = CleanIds(ids);
+        using var conn = Open();
+        using var tx = conn.BeginTransaction(deferred: false);
+        RequireActiveUser(conn, tx, userId);
+        var at = Now();
+        var reopened = new List<long>();
+        var alreadyOpen = new List<long>();
+        var notFound = new List<long>();
+        foreach (var id in list)
+        {
+            var changed = Execute(conn, tx,
+                "UPDATE warning SET status = 'open', resolved_by = NULL, resolved_at = NULL, memo = NULL WHERE id = $id AND status = 'done'",
+                ("$id", id));
+            if (changed == 1)
+            {
+                AddEvent(conn, tx, id, ActionReopen, userId, at, null);
+                reopened.Add(id);
+            }
+            else if (Scalar(conn, tx, "SELECT COUNT(*) FROM warning WHERE id = $id", ("$id", id)) > 0)
+            {
+                alreadyOpen.Add(id);
+            }
+            else
+            {
+                notFound.Add(id);
+            }
+        }
+        tx.Commit();
+        return new ReopenResult(reopened, alreadyOpen, notFound);
+    }
+
+    public IReadOnlyList<EventDto> Events(long warningId)
+    {
+        using var conn = Open();
+        if (Scalar(conn, null, "SELECT COUNT(*) FROM warning WHERE id = $id", ("$id", warningId)) == 0)
+        {
+            throw new ApiException(404, "警告が見つかりません。");
+        }
+        return Query(conn, null,
+            "SELECT e.action, u.name, e.at, e.memo FROM warning_event e LEFT JOIN app_user u ON u.id = e.user_id "
+            + "WHERE e.warning_id = $id ORDER BY e.id",
+            r => new EventDto(r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3)),
+            ("$id", warningId));
+    }
+
+    private static void AddEvent(SqliteConnection conn, SqliteTransaction tx, long warningId, string action, long userId, string at, string? memo) =>
+        Execute(conn, tx,
+            "INSERT INTO warning_event (warning_id, action, user_id, at, memo) VALUES ($w, $action, $user, $at, $memo)",
+            ("$w", warningId), ("$action", action), ("$user", userId), ("$at", at), ("$memo", memo));
+
+    private static List<long> CleanIds(IReadOnlyList<long>? ids)
+    {
+        if (ids is null || ids.Count == 0)
+        {
+            throw new ApiException(400, "行を選んでください。");
+        }
+        var list = ids.Distinct().ToList();
+        if (list.Count > MaxIds)
+        {
+            throw new ApiException(400, $"一度に選べるのは {MaxIds} 行までです。");
+        }
+        return list;
+    }
+
+    private static string? CleanMemo(string? memo)
+    {
+        var clean = (memo ?? "").Trim();
+        if (clean.Length > MaxMemoLength)
+        {
+            throw new ApiException(400, $"メモは {MaxMemoLength} 文字までにしてください。");
+        }
+        return clean.Length == 0 ? null : clean;
+    }
+
+    // ---- SQL の小道具 ----
+
+    private static SqliteCommand Command(SqliteConnection conn, SqliteTransaction? tx, string sql, (string Name, object? Value)[] args)
+    {
+        var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (name, value) in args)
+        {
+            cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        }
+        return cmd;
+    }
+
+    private static int Execute(SqliteConnection conn, SqliteTransaction? tx, string sql, params (string Name, object? Value)[] args)
+    {
+        using var cmd = Command(conn, tx, sql, args);
+        return cmd.ExecuteNonQuery();
+    }
+
+    private static long Scalar(SqliteConnection conn, SqliteTransaction? tx, string sql, params (string Name, object? Value)[] args)
+    {
+        using var cmd = Command(conn, tx, sql, args);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private static List<T> Query<T>(SqliteConnection conn, SqliteTransaction? tx, string sql, Func<SqliteDataReader, T> read,
+        params (string Name, object? Value)[] args)
+    {
+        using var cmd = Command(conn, tx, sql, args);
+        using var reader = cmd.ExecuteReader();
+        var rows = new List<T>();
+        while (reader.Read())
+        {
+            rows.Add(read(reader));
+        }
+        return rows;
+    }
+}

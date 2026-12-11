@@ -7,3 +7,7 @@ build/
 dist/
 data/
 wholesale_alert_web/
+server/**/bin/
+server/**/obj/
+server/**/TestResults/
+tools/server_check_*.txt

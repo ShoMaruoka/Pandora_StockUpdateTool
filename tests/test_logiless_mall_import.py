@@ -36,6 +36,8 @@ from logiless_mall_import import (  # noqa: E402
     prune_archive,
     resolve_import,
     route_report,
+    store_warnings,
+    warning_settings,
     run,
     waiting_files,
 )
@@ -753,6 +755,80 @@ class SpReportTest(unittest.TestCase):
         self.run_with_check(lambda successes: asked.append(1) or [], import_csv=lambda path: parse_sp_results(""))
         self.run_with_check(lambda successes: asked.append(1) or [], import_csv=None)  # dry-run
         self.assertEqual(asked, [])
+
+    def run_with_save(self, save_warnings, import_csv=lambda path: parse_sp_results(CONSOLE_SAMPLE), check_warehouses=None):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "in").mkdir()
+            return run(
+                now=NOW, since=datetime(2026, 12, 3, 12, 0), until=datetime(2026, 12, 3, 12, 14), input_dir=base / "in",
+                fetch_orders=lambda s, u: [sample_order(code="new-1")], read_states=lambda codes: {}, state={},
+                import_csv=import_csv, archive_dir=base / "archive", check_warehouses=check_warehouses,
+                save_warnings=save_warnings,
+            )
+
+    def test_warnings_are_saved_to_the_list_with_the_csv_name(self) -> None:
+        # 取込結果の警告は、注残の警告一覧にも残す（2026-12-11。docs/注残警告一覧_仕様.md）
+        saved = []
+        nekopos = [{"区分": "ネコポス倉庫", "受注番号": "200885820", "注文番号": "x", "明細番号": "1", "WebCD": "312378", "内容": "n"}]
+        result = self.run_with_save(
+            lambda rows, csv_name, at: saved.append((rows, csv_name, at)), check_warehouses=lambda successes: nekopos
+        )
+        self.assertEqual(len(saved), 1)
+        rows, csv_name, at = saved[0]
+        self.assertEqual(rows, result.sp_report.warnings)  # SO9610 の 3 件とネコポス倉庫の 1 件
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(csv_name, result.csv_path.name)
+        self.assertEqual(at, NOW)
+
+    def test_save_failure_does_not_fail_the_run(self) -> None:
+        def broken(rows, csv_name, at):
+            raise OSError("database is locked")
+
+        result = self.run_with_save(broken)
+        self.assertEqual(result.status, "ok")
+        last = result.sp_report.warnings[-1]
+        self.assertEqual(last["区分"], "一覧保存")
+        self.assertIn("一覧に保存できませんでした", last["内容"])
+        self.assertIn("一覧保存", build_import_report(result)["message"])
+
+    def test_nothing_is_saved_without_warnings_or_in_dry_run(self) -> None:
+        saved = []
+        no_warnings = "成功,200885820,503-1111111-2222222,1\n"
+        self.run_with_save(lambda *a: saved.append(a), import_csv=lambda path: parse_sp_results(no_warnings))
+        self.run_with_save(lambda *a: saved.append(a), import_csv=None)  # dry-run
+        self.assertEqual(saved, [])
+
+    def test_store_warnings_without_a_saver_does_nothing(self) -> None:
+        report = parse_sp_results(CONSOLE_SAMPLE)
+        store_warnings(report, None, "a.csv", NOW)
+        self.assertEqual(len(report.warnings), 3)
+
+    def test_list_url_is_added_only_when_there_are_warnings(self) -> None:
+        url = "http://server:8081/warnings.html"
+        with_warnings = RunResult(csv_path=Path("a.csv"), sp_report=parse_sp_results(CONSOLE_SAMPLE))
+        self.assertIn(url, build_import_report(with_warnings, url)["message"])
+        self.assertNotIn(url, build_import_report(with_warnings)["message"])
+        only_success = RunResult(csv_path=Path("a.csv"), sp_report=parse_sp_results("成功,200885820,503-1,1\n"))
+        self.assertNotIn(url, build_import_report(only_success, url)["message"])
+
+    def test_list_url_is_added_to_the_held_report(self) -> None:
+        url = "http://server:8081/warnings.html"
+        state: dict = {}
+        result = RunResult(csv_path=Path("a.csv"), sp_report=parse_sp_results(CONSOLE_SAMPLE))
+        route_report(state, result, datetime(2026, 12, 5, 10, 2), holding=True, list_url=url)
+        notice, released = route_report(state, RunResult(), datetime(2026, 12, 7, 8, 2), holding=False, list_url=url)
+        self.assertTrue(released)
+        self.assertIn(url, notice["message"])
+
+    def test_warning_settings_are_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            db, url = warning_settings(path)
+            self.assertEqual(db.parts[-3:], ("data", "order_warnings", "order_warnings.db"))
+            self.assertEqual(url, "")
+            path.write_text('{"ORDER_WARNINGS_DB": "D:/x/w.db", "ORDER_WARNINGS_URL": " http://s:8081/warnings.html "}', encoding="utf-8")
+            self.assertEqual(warning_settings(path), (Path("D:/x/w.db"), "http://s:8081/warnings.html"))
 
     def test_console_importer_returns_the_report(self) -> None:
         def runner(command, **kwargs):

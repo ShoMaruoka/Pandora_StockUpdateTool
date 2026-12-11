@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>パンドラ｜注残の警告一覧</title>
+<!--
+  注残の警告一覧と消し込み（docs/注残警告一覧_仕様.md「画面」）。
+  データは同じサイトの /api（server/OrderWarnings.Api）から読む。外部の CDN は読まない。
+-->
+<style>
+:root{color-scheme:light;font-family:"Yu Gothic UI","Meiryo",system-ui,sans-serif;color:#172b3a;background:#f3f6f8;font-size:14px;--navy:#183f56;--line:#d9e2e7;--muted:#536a78;--teal:#077a73}
+*{box-sizing:border-box}body{margin:0}
+.app{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh}
+.side{background:#142b43;color:#e8eef3;padding:26px 12px 18px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.side .brand{padding:0 12px 22px}.side .brand strong{display:block;font-size:22px;letter-spacing:.02em}.side .brand span{font-size:12px;color:#a9bccb}
+.side a{display:block;color:#d6e1ea;text-decoration:none;padding:11px 14px;border-radius:8px;font-size:14px}.side a:hover{background:#1f3a57}.side a[aria-current="page"]{background:#2b537a;color:white;font-weight:700}
+.side a:focus-visible{outline:3px solid #7bc5bc;outline-offset:1px}.side .foot{margin-top:auto;padding:0 12px;font-size:11px;color:#8ea4b6}
+main{padding:26px 24px 40px;min-width:0}
+.topbar{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.mark{width:44px;height:44px;border-radius:13px;background:var(--navy);color:white;display:grid;place-items:center;font-weight:bold;font-size:17px}
+h1{font-size:24px;margin:0;color:var(--navy);line-height:1.35}h2{font-size:17px;margin:0 0 10px;color:var(--navy)}p{margin:5px 0;line-height:1.6}
+.sub,.muted{color:var(--muted);font-size:12px}
+.panel{background:white;border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:16px;box-shadow:0 2px 7px #16354a07}
+button{font:inherit;font-weight:bold;border:0;border-radius:8px;padding:9px 14px;cursor:pointer;background:var(--teal);color:white}
+button.secondary{background:#eef4f6;color:var(--navy);border:1px solid #cbdce4}button.danger{background:#fff0ee;color:#9e252a;border:1px solid #f1c2c0}
+button.link{background:none;color:#1f5a85;padding:2px 4px;font-weight:700}
+button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #7bc5bc;outline-offset:2px}
+input,select{font:inherit;border:1px solid #b9cdd5;border-radius:7px;padding:7px 10px;background:white;color:#172b3a}
+.banner{padding:12px 14px;border-radius:10px;background:#fff0ee;color:#9e252a;border:1px solid #f1c2c0;font-weight:700;margin-bottom:14px;white-space:pre-wrap}
+.msg{white-space:pre-wrap;padding:10px 12px;border-radius:8px;background:#eef5f6;margin:10px 0 0;color:#2f5664}.msg.err{background:#fff0ee;color:#9e252a}
+.who{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}.who strong{font-size:15px;color:var(--navy)}
+.badge{display:inline-block;border-radius:5px;padding:2px 7px;font-size:11px;font-weight:700;background:#e4eef3;color:#315065}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.card{background:white;border:1px solid var(--line);border-radius:12px;padding:12px 14px;border-top:4px solid #36596c}.card span{display:block;font-size:12px;font-weight:700;color:#36586b}.card strong{font-size:28px;font-weight:800;font-variant-numeric:tabular-nums;color:var(--navy)}
+.card.total{border-top-color:#c02b43;background:#fff5f5}.card.total strong{color:#b62338}
+.filters,.bulk{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}.filters label,.bulk label{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#36586b}
+.filters input[type=search]{min-width:230px}.bulk{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.bulk input[type=text]{min-width:280px}
+.scroll{overflow-x:auto;max-width:100%}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th{text-align:left;background:#254b60;color:white;padding:10px 8px;white-space:nowrap;position:sticky;top:0}
+td{padding:9px 8px;border-bottom:1px solid #e6ecef;vertical-align:top}tbody tr:nth-child(even){background:#f7fafb}
+td.nowrap{white-space:nowrap}td.content{min-width:260px;max-width:460px}td.memo{max-width:220px}
+tr.done{color:#6b7a82}tr.done td.content{text-decoration:none}
+tr.selected{background:#e8f6f3!important}
+tr.history td{background:#f8fafb;font-size:12px}
+.tag{display:inline-block;border-radius:5px;font-weight:700;padding:3px 8px;white-space:nowrap;font-size:12px;background:#eef3f6;color:#355466}
+.c-引当{background:#ffecae;color:#814600}.c-受注未作成{background:#b9253c;color:white}.c-ネコポス倉庫{background:#dbe9ff;color:#1d4c8f}.c-一覧保存{background:#fde4e6;color:#a42339}
+.st-open{background:#fff0ca;color:#814600}.st-done{background:#dff3e7;color:#17663b}
+dialog{border:1px solid var(--line);border-radius:14px;padding:20px 22px;max-width:520px;width:calc(100% - 32px)}dialog::backdrop{background:#0d1f2d66}
+dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+#userTable td{vertical-align:middle}
+[hidden]{display:none!important}
+@media(max-width:900px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;padding:10px}.side .brand,.side .foot{display:none}main{padding:16px 10px}}
+</style>
+</head>
+<body>
+<div class="app">
+<nav class="side" aria-label="表示の切り替え">
+<div class="brand"><strong>PANDORA</strong><span>在庫・販売管理</span></div>
+<a href="index.html#dashboard">ダッシュボード</a>
+<a href="index.html#orders">発注・在庫チェック</a>
+<a href="index.html#cart">カート喪失・利益</a>
+<a href="index.html#history">販売実績・履歴</a>
+<a href="index.html#data">データ・設定</a>
+<a href="warnings.html" aria-current="page">注残の警告</a>
+<div class="foot">消し込みはこの画面の記録だけです。販売管理の受注は販売管理で直してください。</div>
+</nav>
+<main>
+<header class="topbar">
+<div style="display:flex;align-items:center;gap:12px"><div class="mark" aria-hidden="true">P</div><div><h1>注残の警告一覧</h1><p class="sub">注残取込（ロジレス_mall）の取込結果の警告・エラー。販売管理で処理したら「済み」にします。</p></div></div>
+<div class="who"><span>ユーザー</span><strong id="userName">—</strong><span id="userAdmin" class="badge" hidden>管理者</span><button id="switchUser" class="secondary">切り替え</button><button id="manageUsers" class="secondary" hidden>ユーザー管理</button></div>
+</header>
+<div id="banner" class="banner" role="alert" hidden></div>
+
+<div class="cards" id="cards" aria-live="polite"></div>
+
+<section class="panel">
+<div class="filters">
+<label>表示 <select id="status"><option value="open" selected>未処理</option><option value="done">済み</option><option value="all">すべて</option></select></label>
+<label>区分 <select id="category"><option value="">すべて</option></select></label>
+<label>取込日 <input id="from" type="date" aria-label="取込日の始め"> 〜 <input id="to" type="date" aria-label="取込日の終わり"></label>
+<label>検索 <input id="q" type="search" placeholder="受注番号・注文番号・WebCD"></label>
+<button id="reload" class="secondary">再読み込み</button>
+<span id="listInfo" class="muted"></span>
+</div>
+<div class="bulk">
+<span id="selectedInfo" class="muted">0 行を選択</span>
+<label>メモ（任意） <input id="memo" type="text" maxlength="200" placeholder="例: 販売管理で引当を直した"></label>
+<button id="resolve" disabled>選んだ行を済みにする</button>
+<button id="reopen" class="danger" disabled>選んだ行を戻す</button>
+<button id="clearSelection" class="secondary" disabled>選択を外す</button>
+</div>
+<p id="actionMsg" class="msg" role="status" aria-live="polite" hidden></p>
+</section>
+
+<section class="panel">
+<div class="scroll"><table>
+<thead><tr><th><input type="checkbox" id="checkAll" aria-label="表示している行をすべて選ぶ"></th><th>取込日時</th><th>区分</th><th>受注番号</th><th>注文番号</th><th>明細</th><th>WebCD</th><th>内容</th><th>状態</th><th>処理者</th><th>処理日時</th><th>メモ</th><th>操作</th></tr></thead>
+<tbody id="body"></tbody>
+</table></div>
+<p id="emptyMsg" class="muted" hidden>表示する警告はありません。</p>
+</section>
+</main>
+</div>
+
+<dialog id="userDialog" aria-labelledby="userDialogTitle">
+<h2 id="userDialogTitle">ユーザーを選んでください</h2>
+<p class="sub">選んだユーザーの名前で、消し込みの記録が残ります。このブラウザーに覚えておきます。</p>
+<div class="row"><select id="userSelect" aria-label="ユーザー"></select><button id="userOk">このユーザーで使う</button><button id="userCancel" class="secondary">閉じる</button></div>
+<p id="userDialogMsg" class="msg err" hidden></p>
+</dialog>
+
+<dialog id="adminDialog" aria-labelledby="adminDialogTitle" style="max-width:680px">
+<h2 id="adminDialogTitle">ユーザー管理</h2>
+<div class="row"><label>表示名 <input id="newName" type="text" maxlength="30"></label><label><input id="newAdmin" type="checkbox"> 管理者</label><button id="addUser">追加</button></div>
+<p id="adminMsg" class="msg" hidden></p>
+<div class="scroll" style="margin-top:12px"><table id="userTable"><thead><tr><th>表示名</th><th>種類</th><th>状態</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+<div class="row"><button id="adminClose" class="secondary">閉じる</button></div>
+</dialog>
+
+<script>
+"use strict";
+const API = "api";
+const USER_KEY = "orderWarnings.userId";
+const CATEGORIES = ["引当", "受注未作成", "ネコポス倉庫", "送付先文字数超過", "依頼主追記なし", "廃盤", "出荷単位数", "一覧保存"];
+const ACTION_NAMES = {resolve: "済みにした", reopen: "戻した"};
+const el = id => document.getElementById(id);
+const state = {user: null, items: [], selected: new Set(), openHistory: new Set()};
+
+async function api(path, body) {
+  const options = body === undefined ? {cache: "no-store"} : {
+    method: "POST", cache: "no-store",
+    headers: {"Content-Type": "application/json", "X-Requested-With": "OrderWarnings"},
+    body: JSON.stringify(body),
+  };
+  let response;
+  try {
+    response = await fetch(API + path, options);
+  } catch (e) {
+    throw new Error("警告の一覧のサーバーに届きません。ネットワークか、サーバーの /api を確かめてください。");
+  }
+  let data = null;
+  try { data = await response.json(); } catch (e) { /* 本文なし */ }
+  if (!response.ok) {
+    const error = new Error((data && data.error) || ("サーバーでエラーが起きました（" + response.status + "）。"));
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function showBanner(text) { el("banner").textContent = text || ""; el("banner").hidden = !text; }
+function showMsg(id, text, isError) {
+  const box = el(id);
+  box.textContent = text || "";
+  box.hidden = !text;
+  box.classList.toggle("err", !!isError);
+}
+function td(row, text, cls) {
+  const cell = document.createElement("td");
+  cell.textContent = text ?? "";
+  if (cls) cell.className = cls;
+  row.append(cell);
+  return cell;
+}
+function tag(text, cls) {
+  const span = document.createElement("span");
+  span.className = "tag " + cls;
+  span.textContent = text;
+  return span;
+}
+
+// ---- ユーザー ----
+
+async function loadUsers() { return await api("/users"); }
+
+async function chooseUser(force) {
+  let users;
+  try { users = await loadUsers(); } catch (e) { showBanner(e.message); return; }
+  const saved = Number(localStorage.getItem(USER_KEY) || 0);
+  const found = users.find(u => u.id === saved);
+  if (found && !force) { setUser(found); return; }
+  const select = el("userSelect");
+  select.replaceChildren();
+  for (const u of users) {
+    const option = document.createElement("option");
+    option.value = u.id;
+    option.textContent = u.name + (u.isAdmin ? "（管理者）" : "");
+    if (state.user && state.user.id === u.id) option.selected = true;
+    select.append(option);
+  }
+  el("userOk").disabled = users.length === 0;
+  showMsg("userDialogMsg", users.length ? (saved && !found ? "前に選んだユーザーは無効になっています。選び直してください。" : "") : "ユーザーがいません。管理者に登録を頼んでください。", true);
+  el("userCancel").hidden = !state.user;
+  if (!el("userDialog").open) el("userDialog").showModal();
+  el("userDialog")._users = users;
+}
+
+function setUser(user) {
+  state.user = user;
+  localStorage.setItem(USER_KEY, String(user.id));
+  el("userName").textContent = user.name;
+  el("userAdmin").hidden = !user.isAdmin;
+  el("manageUsers").hidden = !user.isAdmin;
+  updateSelection();
+}
+
+el("userOk").addEventListener("click", () => {
+  const id = Number(el("userSelect").value);
+  const user = (el("userDialog")._users || []).find(u => u.id === id);
+  if (!user) return;
+  setUser(user);
+  el("userDialog").close();
+});
+el("userCancel").addEventListener("click", () => el("userDialog").close());
+el("userDialog").addEventListener("cancel", e => { if (!state.user) e.preventDefault(); });
+el("switchUser").addEventListener("click", () => chooseUser(true));
+
+/** ユーザーが無効になっていたら（API が 400 で「選び直して」と返したら）選び直させる。 */
+function handleUserError(e) {
+  if (e.status === 400 && /選び直して/.test(e.message)) {
+    localStorage.removeItem(USER_KEY);
+    state.user = null;
+    el("userName").textContent = "—";
+    chooseUser(true);
+    return true;
+  }
+  return false;
+}
+
+// ---- 一覧 ----
+
+function query() {
+  const params = new URLSearchParams();
+  params.set("status", el("status").value);
+  for (const name of ["category", "q", "from", "to"]) {
+    const value = el(name).value.trim();
+    if (value) params.set(name, value);
+  }
+  return "?" + params.toString();
+}
+
+async function loadWarnings() {
+  let list;
+  try {
+    list = await api("/warnings" + query());
+  } catch (e) {
+    showBanner("警告の一覧を読めません。\n" + e.message);
+    return;
+  }
+  showBanner("");
+  state.items = list.items;
+  const visible = new Set(list.items.map(w => w.id));
+  for (const id of [...state.selected]) if (!visible.has(id)) state.selected.delete(id);
+  renderCards(list);
+  renderCategories(list.openByCategory);
+  renderRows();
+  el("listInfo").textContent = list.items.length + " 行" + (list.truncated ? "（多いので新しい " + list.items.length + " 行だけ表示。絞り込んでください）" : "");
+}
+
+function renderCards(list) {
+  const cards = el("cards");
+  cards.replaceChildren();
+  const add = (label, value, cls) => {
+    const card = document.createElement("div");
+    card.className = "card" + (cls ? " " + cls : "");
+    const span = document.createElement("span");
+    span.textContent = label;
+    const strong = document.createElement("strong");
+    strong.textContent = value;
+    card.append(span, strong);
+    cards.append(card);
+  };
+  add("未処理 合計", list.openTotal, "total");
+  for (const [name, count] of Object.entries(list.openByCategory)) add(name, count);
+}
+
+function renderCategories(counts) {
+  const select = el("category");
+  const current = select.value;
+  const names = [...new Set([...CATEGORIES, ...Object.keys(counts)])];
+  select.replaceChildren(new Option("すべて", ""));
+  for (const name of names) select.append(new Option(name + (counts[name] ? "（未処理 " + counts[name] + "）" : ""), name));
+  select.value = current;
+}
+
+function renderRows() {
+  const body = el("body");
+  body.replaceChildren();
+  for (const w of state.items) {
+    const row = document.createElement("tr");
+    row.className = (w.status === "done" ? "done" : "") + (state.selected.has(w.id) ? " selected" : "");
+    const pick = document.createElement("td");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = state.selected.has(w.id);
+    box.setAttribute("aria-label", "選ぶ: " + (w.orderNo || w.orderRef));
+    box.addEventListener("change", () => { toggle(w.id, box.checked); });
+    pick.append(box);
+    row.append(pick);
+    td(row, w.importedAt, "nowrap");
+    td(row, "").append(tag(w.category, "c-" + w.category));
+    td(row, w.orderNo || "-", "nowrap");
+    td(row, w.orderRef || "-", "nowrap");
+    td(row, w.lineNo || "-", "nowrap");
+    td(row, w.webcd || "-", "nowrap");
+    td(row, w.content, "content");
+    td(row, "").append(tag(w.status === "done" ? "済み" : "未処理", "st-" + w.status));
+    td(row, w.resolvedBy || "", "nowrap");
+    td(row, w.resolvedAt || "", "nowrap");
+    td(row, w.memo || "", "memo");
+    const ops = td(row, "", "nowrap");
+    if (w.orderNo) {
+      const same = document.createElement("button");
+      same.className = "link";
+      same.textContent = "同じ受注を選ぶ";
+      same.addEventListener("click", () => selectOrder(w.orderNo));
+      ops.append(same);
+    }
+    const history = document.createElement("button");
+    history.className = "link";
+    history.textContent = state.openHistory.has(w.id) ? "履歴を閉じる" : "履歴";
+    history.setAttribute("aria-expanded", String(state.openHistory.has(w.id)));
+    history.addEventListener("click", () => toggleHistory(w.id));
+    ops.append(history);
+    body.append(row);
+    if (state.openHistory.has(w.id)) {
+      const extra = document.createElement("tr");
+      extra.className = "history";
+      const cell = document.createElement("td");
+      cell.colSpan = 13;
+      cell.textContent = "読み込んでいます…";
+      extra.append(cell);
+      body.append(extra);
+      fillHistory(w.id, cell);
+    }
+  }
+  el("emptyMsg").hidden = state.items.length > 0;
+  updateSelection();
+}
+
+async function fillHistory(id, cell) {
+  try {
+    const events = await api("/warnings/" + id + "/events");
+    cell.textContent = events.length
+      ? events.map(e => e.at + "　" + (e.user || "（不明）") + " が" + (ACTION_NAMES[e.action] || e.action) + (e.memo ? "（メモ: " + e.memo + "）" : "")).join("\n")
+      : "まだ操作の履歴はありません。";
+    cell.style.whiteSpace = "pre-wrap";
+  } catch (e) {
+    cell.textContent = "履歴を読めません: " + e.message;
+  }
+}
+
+function toggle(id, on) {
+  if (on) state.selected.add(id); else state.selected.delete(id);
+  renderRows();
+}
+function toggleHistory(id) {
+  if (state.openHistory.has(id)) state.openHistory.delete(id); else state.openHistory.add(id);
+  renderRows();
+}
+function selectOrder(orderNo) {
+  for (const w of state.items) if (w.orderNo === orderNo) state.selected.add(w.id);
+  renderRows();
+}
+function updateSelection() {
+  const count = state.selected.size;
+  el("selectedInfo").textContent = count + " 行を選択";
+  const chosen = state.items.filter(w => state.selected.has(w.id));
+  el("resolve").disabled = !state.user || !chosen.some(w => w.status === "open");
+  el("reopen").disabled = !state.user || !chosen.some(w => w.status === "done");
+  el("clearSelection").disabled = count === 0;
+  const all = el("checkAll");
+  all.checked = state.items.length > 0 && state.items.every(w => state.selected.has(w.id));
+  all.indeterminate = count > 0 && !all.checked;
+}
+
+el("checkAll").addEventListener("change", () => {
+  for (const w of state.items) {
+    if (el("checkAll").checked) state.selected.add(w.id); else state.selected.delete(w.id);
+  }
+  renderRows();
+});
+el("clearSelection").addEventListener("click", () => { state.selected.clear(); renderRows(); });
+
+el("resolve").addEventListener("click", async () => {
+  const ids = state.items.filter(w => state.selected.has(w.id) && w.status === "open").map(w => w.id);
+  if (!ids.length) return;
+  el("resolve").disabled = true;
+  try {
+    const result = await api("/warnings/resolve", {ids, userId: state.user.id, memo: el("memo").value});
+    const lines = [result.resolved.length + " 行を済みにしました。"];
+    for (const a of result.alreadyDone) lines.push("ID " + a.id + " はすでに " + (a.by || "（不明）") + " が " + (a.at || "") + " に済みにしていました。");
+    if (result.notFound.length) lines.push(result.notFound.length + " 行は見つかりませんでした（消えた可能性があります）。");
+    showMsg("actionMsg", lines.join("\n"), result.alreadyDone.length > 0 || result.notFound.length > 0);
+    el("memo").value = "";
+    state.selected.clear();
+  } catch (e) {
+    if (!handleUserError(e)) showMsg("actionMsg", e.message, true);
+  }
+  await loadWarnings();
+});
+
+el("reopen").addEventListener("click", async () => {
+  const ids = state.items.filter(w => state.selected.has(w.id) && w.status === "done").map(w => w.id);
+  if (!ids.length) return;
+  if (!confirm(ids.length + " 行を未処理に戻します。処理者・日時・メモは消えます（履歴には残ります）。よろしいですか？")) return;
+  try {
+    const result = await api("/warnings/reopen", {ids, userId: state.user.id});
+    showMsg("actionMsg", result.reopened.length + " 行を未処理に戻しました。", false);
+    state.selected.clear();
+  } catch (e) {
+    if (!handleUserError(e)) showMsg("actionMsg", e.message, true);
+  }
+  await loadWarnings();
+});
+
+for (const id of ["status", "category", "from", "to"]) el(id).addEventListener("change", () => { state.selected.clear(); loadWarnings(); });
+let searchTimer = 0;
+el("q").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadWarnings, 300); });
+el("reload").addEventListener("click", loadWarnings);
+
+// ---- ユーザー管理（管理者だけ。権限は API が判定する） ----
+
+async function loadAdminUsers() {
+  const body = el("userTable").tBodies[0];
+  body.replaceChildren();
+  let users;
+  try { users = await api("/users?all=1&actorId=" + state.user.id); } catch (e) { showMsg("adminMsg", e.message, true); return; }
+  for (const u of users) {
+    const row = document.createElement("tr");
+    td(row, u.name);
+    td(row, u.isAdmin ? "管理者" : "一般");
+    td(row, u.active ? "有効" : "無効");
+    const ops = td(row, "", "nowrap");
+    const toggleActive = document.createElement("button");
+    toggleActive.className = "secondary";
+    toggleActive.textContent = u.active ? "無効にする" : "有効にする";
+    toggleActive.addEventListener("click", () => adminAction("/users/" + u.id + (u.active ? "/disable" : "/enable"), {actorId: state.user.id}));
+    const toggleAdmin = document.createElement("button");
+    toggleAdmin.className = "secondary";
+    toggleAdmin.textContent = u.isAdmin ? "管理者を外す" : "管理者にする";
+    toggleAdmin.addEventListener("click", () => adminAction("/users/" + u.id + "/admin", {actorId: state.user.id, on: !u.isAdmin}));
+    ops.append(toggleActive, " ", toggleAdmin);
+    body.append(row);
+  }
+}
+
+async function adminAction(path, body) {
+  try {
+    const user = await api(path, body);
+    showMsg("adminMsg", user.name + " を更新しました。", false);
+    if (user.id === state.user.id) {
+      if (!user.active) { await chooseUser(true); el("adminDialog").close(); return; }
+      setUser(user);
+      if (!user.isAdmin) { el("adminDialog").close(); return; }
+    }
+  } catch (e) {
+    showMsg("adminMsg", e.message, true);
+  }
+  await loadAdminUsers();
+}
+
+el("manageUsers").addEventListener("click", async () => {
+  showMsg("adminMsg", "", false);
+  el("adminDialog").showModal();
+  await loadAdminUsers();
+});
+el("addUser").addEventListener("click", async () => {
+  try {
+    const user = await api("/users", {name: el("newName").value, isAdmin: el("newAdmin").checked, actorId: state.user.id});
+    showMsg("adminMsg", user.name + " を追加しました。", false);
+    el("newName").value = "";
+    el("newAdmin").checked = false;
+  } catch (e) {
+    showMsg("adminMsg", e.message, true);
+  }
+  await loadAdminUsers();
+});
+el("adminClose").addEventListener("click", () => el("adminDialog").close());
+
+// ---- 開始 ----
+
+(async () => {
+  await chooseUser(false);
+  await loadWarnings();
+})();
+</script>
+</body>
+</html>

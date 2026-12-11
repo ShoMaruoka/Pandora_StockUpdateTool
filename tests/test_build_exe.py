@@ -64,7 +64,7 @@ class TargetsTest(unittest.TestCase):
         command = build_exe.pyinstaller_command("logiless_mall_import")
         self.assertTrue(command[-1].endswith("logiless_mall_import.py"))
         hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
-        for module in ("logiless_api", "logiless_orders", "logiless_order_csv", "logiless_tw230", "ship_source", "notify_chatwork", "business_day", "jpholiday", "amazon_ship_pattern", "amazon_listings", "nekopos_warehouse", "pyodbc"):
+        for module in ("logiless_api", "logiless_orders", "logiless_order_csv", "logiless_tw230", "ship_source", "notify_chatwork", "business_day", "jpholiday", "amazon_ship_pattern", "amazon_listings", "nekopos_warehouse", "order_warnings_store", "pyodbc"):
             self.assertIn(module, hidden)
         for name in build_exe.MALL_HIDDEN:
             with self.subTest(name=name):

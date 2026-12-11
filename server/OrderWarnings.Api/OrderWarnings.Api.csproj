@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    注残の警告一覧の API（docs/注残警告一覧_仕様.md）。サーバー（UNIVERSALSV）の ASP.NET Core 8 で動かす。
+    IIS の WholesaleAlert サイトの下のアプリケーション /api に、framework-dependent で置く。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OrderWarnings.Api</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 表の定義の正。注残取込（tools/order_warnings_store.py）も同じ文を持つ -->
+    <EmbeddedResource Include="schema.sql" LogicalName="OrderWarnings.Api.schema.sql" />
+  </ItemGroup>
+
+</Project>
