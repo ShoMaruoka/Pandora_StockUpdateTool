@@ -79,7 +79,7 @@
 3. `completeOrderShipping`（`orderShippingId`・`orderTransactionId`）… 発送完了
 
 - 1 注文を複数の荷物に分けられる（Amazon 出荷通知の「2箱目以降」に近い扱いが要る）。
-- **配送会社を指定する項目は無い**（2026-12-07 サンドボックスのスキーマで確認）。送るのは追跡番号（`trackingCode`）だけ。
+- **配送会社を指定する項目は無い**（2026-12-07 サンドボックスのスキーマで確認。2026-12-14 本番のスキーマでも同じ。`OrderShipping` にも配送会社の欄は無い）。送るのは追跡番号（`trackingCode`）だけ。指定の方法・今後の予定はメルカリへ問い合わせ中（2026-12-14）。
   - `UpdateOrderShippingTrackingCodeInput` = `orderShippingId`・`orderTransactionId`・`trackingCode`（すべて必須）
   - `CompleteOrderShippingInput` = `orderShippingId`・`orderTransactionId`
   - `CreateOrderShippingInput` = `idempotencyKey`（失敗時は同じキーで再送）・`orderTransactionId`・`products`（`OrderShippingProductInput` の配列）
