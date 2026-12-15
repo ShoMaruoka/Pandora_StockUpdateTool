@@ -1,0 +1,778 @@
+"""楽天・Yahoo 注文更新。今は担当者が RakutenOrderUP で押している ②・① と、手作業の ④ を自動で回す。
+
+    py -3 tools/rakuten_order_update.py                          全店舗（楽天 3 店舗＋Yahoo）を順に回す
+    py -3 tools/rakuten_order_update.py --store pandora          1 店舗だけ
+    py -3 tools/rakuten_order_update.py --only ship              1 つの処理だけ（info / thanks / ship）
+    py -3 tools/rakuten_order_update.py --dry-run                読むだけ。送る予定を監査 CSV と画面に出す
+    py -3 tools/rakuten_order_update.py --order 210619-20261215-0300827268   1 注文だけ
+
+仕様: docs/楽天注文更新_仕様.md、実装計画: docs/楽天注文更新_実装計画.md
+"""
+from __future__ import annotations
+
+import csv
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from rakuten_order_notify import StoreResult  # noqa: E402
+from rakuten_rules import (  # noqa: E402
+    CARRIER_OTHER,
+    FLAG_NEKOPOS,
+    PROGRESS_WAIT_CONFIRM,
+    PROGRESS_WAIT_SHIP,
+    SUB_DONE,
+    SUB_TODO,
+    Slip,
+    build_memo,
+    decide_ship,
+    decide_thanks,
+    first_ship_date,
+    info_shipping_date,
+    is_info_target,
+    ship_dates,
+    memo_holds,
+    order_dates_ok,
+    too_many_errors,
+    yahoo_carrier,
+    yahoo_info_change,
+    yahoo_invoices,
+)
+from rakuten_stores import ALL_STORES, customer_order_no, get_store  # noqa: E402
+from secrets_dir import app_root  # noqa: E402
+
+ROOT = app_root()
+STEPS = ("info", "thanks", "ship")
+LOOKBACK = timedelta(days=30)
+LOCK_STALE = timedelta(minutes=70)  # タスクの「停止するまでの時間」1 時間より少し長く
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+RECORD_COLUMNS = ["処理", "注文番号", "客先注文番号", "送り状番号", "状態", "理由", "日時"]
+AUDIT_COLUMNS = ["処理", "注文番号", "客先注文番号", "扱い", "メモ", "発送日", "送り状", "配送会社", "サブステータス", "理由"]
+STATE_DONE = "済"
+STATE_ERROR = "エラー"
+STATE_NOTICED = "通知済み"
+
+# 記録の「処理」の値。② は API ごとに記録し、途中で止まっても同じものを二度送らない
+K_MEMO, K_SHIPDATE, K_INFO, K_SLIP, K_YINFO, K_NOTICE = "memo", "shipdate", "info", "slip", "yahoo_info", "notice"
+
+
+# ---- 記録 ----
+
+class Records:
+    """店舗ごとの sent.csv。dry-run では書かずに、その回の中でだけ覚える。"""
+
+    def __init__(self, path: Path, *, dry_run: bool):
+        from ship_sent import load_records
+
+        self.path = path
+        self.dry_run = dry_run
+        self.rows = load_records(path)
+
+    def _match(self, kind, order, tracking=None, state=STATE_DONE):
+        for r in self.rows:
+            if r.get("処理") == kind and r.get("注文番号") == order and r.get("状態") == state:
+                if tracking is None or r.get("送り状番号") == tracking:
+                    return True
+        return False
+
+    def has(self, kind: str, order: str, tracking: str | None = None) -> bool:
+        return self._match(kind, order, tracking)
+
+    def slips(self, order: str) -> set[str]:
+        return {r.get("送り状番号", "") for r in self.rows
+                if r.get("処理") == K_SLIP and r.get("注文番号") == order and r.get("状態") == STATE_DONE}
+
+    def noticed(self, order: str, reason: str) -> bool:
+        return self._match(K_NOTICE, order, reason, STATE_NOTICED)
+
+    def errored(self, kind: str, order: str) -> bool:
+        return self._match(kind, order, None, STATE_ERROR)
+
+    def add(self, kind: str, order: str, customer_no: str, *, tracking: str = "", state: str = STATE_DONE,
+            reason: str = "", now: datetime) -> None:
+        from ship_sent import append_record
+
+        row = {"処理": kind, "注文番号": order, "客先注文番号": customer_no, "送り状番号": tracking,
+               "状態": state, "理由": reason, "日時": now.strftime(TIME_FORMAT)}
+        self.rows.append(row)
+        if not self.dry_run:
+            append_record(self.path, row, RECORD_COLUMNS)
+
+
+# ---- 基幹 ----
+
+class Kikan:
+    """店舗の得意先CD で基幹を読む（PandoraDB 経由。読むだけ）。"""
+
+    def __init__(self, cursor, customer_cd: str, today: date):
+        self.cursor = cursor
+        self.customer_cd = customer_cd
+        self.today = today
+
+    def order_dates(self, customer_no: str) -> list[date]:
+        from rakuten_source import read_order_dates
+
+        return read_order_dates(self.cursor, customer_no, self.customer_cd)
+
+    def info(self, customer_no: str) -> dict | None:
+        from rakuten_source import read_info
+
+        return read_info(self.cursor, customer_no, self.customer_cd)
+
+    def slips(self, customer_no: str) -> list[Slip]:
+        from rakuten_source import read_slips
+
+        return read_slips(self.cursor, customer_no, self.customer_cd, self.today - LOOKBACK, self.today)
+
+    def multi(self, customer_no: str) -> bool:
+        from rakuten_source import is_multi_warehouse
+
+        return is_multi_warehouse(self.cursor, customer_no, self.customer_cd)
+
+
+# ---- 計画 ----
+
+@dataclass
+class Plan:
+    step: str
+    order: object  # rakuten_rms.Order / yahoo_orders.YahooOrder
+    number: str
+    customer_no: str
+    memo: str | None = None
+    ship_date: str | None = None
+    slips: list = field(default_factory=list)
+    substatus: int | None = None
+    store_status: int | None = None
+    ship_status: bool = False
+    carrier: str = ""
+    skip: str = ""
+
+    @property
+    def sends(self) -> bool:
+        return not self.skip and bool(self.memo or self.ship_date or self.slips or self.substatus)
+
+
+class StoreStopped(Exception):
+    pass
+
+
+def _todo_reason(slips: list[Slip], multi: bool, memo: str | None = "") -> str:
+    reasons = []
+    if memo_holds(memo):
+        reasons.append("ひとことメモに Msg／※")
+    if len(slips) > 1:
+        reasons.append("送り状 2 件以上")
+    if any(str(s.carrier).strip() == CARRIER_OTHER for s in slips):
+        reasons.append("配送会社がその他")
+    if any(int(s.flag or 0) == FLAG_NEKOPOS for s in slips):
+        reasons.append("運送便フラグ")
+    if multi:
+        reasons.append("複数の倉庫")
+    return "・".join(reasons) or "【未】のまま"
+
+
+def _check_dates(kikan, records, result, plan_step, number, customer_no, order_date, today, now) -> str | None:
+    """基幹の受注日を見る。受注が無ければ "none"、古い受注が混ざれば "old"（一度だけ知らせる）、よければ None。"""
+    dates = kikan.order_dates(customer_no)
+    if not dates:
+        return "none"
+    if order_date and not order_dates_ok(dates, order_date, today):
+        reason = "古い受注が混ざる"
+        if not records.noticed(number, reason):
+            result.changed.append({"注文番号": number, "客先注文番号": customer_no, "理由": reason,
+                                   "詳細": "基幹の受注日: " + ", ".join(sorted({d.isoformat() for d in dates}))})
+            records.add(K_NOTICE, number, customer_no, tracking=reason, state=STATE_NOTICED, now=now)
+        return "old"
+    return None
+
+
+def plan_rakuten(store, orders_by_step: dict, kikan, records: Records, result: StoreResult, *, today: date,
+                 now: datetime) -> list[Plan]:
+    sub_id = {SUB_DONE: store.substatus_ship_done, SUB_TODO: store.substatus_ship_todo}
+    plans: list[Plan] = []
+    for step in STEPS:
+        for order in orders_by_step.get(step, []):
+            number = order.number
+            try:
+                cno = customer_order_no(store, number)
+            except ValueError as exc:
+                plans.append(Plan(step, order, number, "", skip=str(exc)))
+                continue
+            plan = Plan(step, order, number, cno)
+            plans.append(plan)
+            check = _check_dates(kikan, records, result, step, number, cno, order.order_date, today, now)
+            if check == "old":
+                plan.skip = "古い受注が混ざる"
+                continue
+
+            if step == "info":
+                # ② はステータスごとに 1 回（100 のときと、300 で「■」が付いたとき。今の運用と同じ）
+                stage = str(order.progress)
+                if records.has(K_INFO, number, stage):
+                    plan.skip = "送った記録あり"
+                    continue
+                info = kikan.info(cno) if check is None else None
+                if info is None:
+                    plan.skip = "基幹に受注が無い"
+                    continue
+                memo = build_memo(info["memo"], order.memo)
+                if not records.has(K_MEMO, number, stage) and memo != order.memo and not _starts_with(order.memo, info["memo"]):
+                    plan.memo = memo
+                if not records.has(K_SHIPDATE, number, stage) and order.packages and order.packages[0].shippings:
+                    plan.ship_date = info_shipping_date(order.shipping_date, info["ship"])
+                # サンクス【未】にするのは 300 の「■」の注文だけ。100 はメモ（と発送日）だけ（2026-12-15 丸岡さん）
+                if order.progress == PROGRESS_WAIT_SHIP:
+                    plan.substatus = store.substatus_thanks
+                if not plan.sends:
+                    plan.skip = "メモは送り済み"
+                continue
+
+            slips = kikan.slips(cno) if check is None else []
+            if step == "thanks":
+                multi = kikan.multi(cno) if slips else False
+                shipped_today = any(s.ship_date == today for s in slips)
+                shipping_today = False
+                if not shipped_today and check is None:
+                    info = kikan.info(cno)
+                    shipping_today = bool(info) and today in ship_dates(info["ship"])
+                d = decide_thanks(slips, today, multi_warehouse=multi, sent=records.slips(number),
+                                  shipping_today=shipping_today)
+                # ひとことメモに Msg／※ があれば【済】にしない（① ④ とも。2026-12-15 丸岡さん）
+                if d.substatus == SUB_DONE and memo_holds(order.memo):
+                    d.substatus = SUB_TODO
+                if d.substatus is None:
+                    plan.skip = "出荷日が今日ではない（サンクス【未】のまま）"
+                    continue
+                plan.slips = d.send
+                plan.substatus = sub_id[d.substatus]
+                if d.substatus == SUB_TODO and shipped_today:
+                    result.todo.append({"注文番号": number, "客先注文番号": cno,
+                                        "理由": _todo_reason(slips, multi, order.memo)})
+                continue
+
+            # ship
+            if not slips:
+                plan.skip = "送り状なし"
+                continue
+            multi = kikan.multi(cno)
+            d = decide_ship(slips, multi_warehouse=multi, sent=records.slips(number))
+            # ひとことメモに Msg／※ があれば【済】にしない（① ④ とも。2026-12-15 丸岡さん）
+            if d.substatus == SUB_DONE and memo_holds(order.memo):
+                d.substatus = SUB_TODO if d.send else None
+            if d.changed:
+                plan.skip = "送った後に送り状が変わった"
+                if not records.noticed(number, plan.skip):
+                    result.changed.append({"注文番号": number, "客先注文番号": cno, "理由": plan.skip,
+                                           "詳細": "送った: " + ", ".join(sorted(records.slips(number)))
+                                                   + " / 今: " + ", ".join(s.key for s in slips)})
+                    records.add(K_NOTICE, number, cno, tracking=plan.skip, state=STATE_NOTICED, now=now)
+                continue
+            plan.slips = d.send
+            # 検索の条件がすでに【未】なので、【未】へは変えない
+            plan.substatus = sub_id[SUB_DONE] if d.substatus == SUB_DONE else None
+            if d.substatus != SUB_DONE:
+                result.todo.append({"注文番号": number, "客先注文番号": cno,
+                                    "理由": _todo_reason(slips, multi, order.memo)})
+            if not plan.sends:
+                plan.skip = "送り済み"
+    return plans
+
+
+def _starts_with(current: str | None, kikan_memo: str | None) -> bool:
+    head = str(kikan_memo or "").strip()
+    return bool(head) and str(current or "").startswith(head)
+
+
+def plan_yahoo(store, orders: list, kikan, records: Records, result: StoreResult, steps, *, today: date,
+               now: datetime) -> list[Plan]:
+    plans: list[Plan] = []
+    for order in orders:
+        number = order.order_id
+        try:
+            cno = customer_order_no(store, number)
+        except ValueError as exc:
+            plans.append(Plan("info", order, number, "", skip=str(exc)))
+            continue
+        order_date = order.order_time.date() if order.order_time else None
+        check = _check_dates(kikan, records, result, "info", number, cno, order_date, today, now)
+        if check is not None:
+            plans.append(Plan("info", order, number, cno,
+                              skip="古い受注が混ざる" if check == "old" else "基幹に受注が無い"))
+            continue
+        if "info" in steps:
+            plan = Plan("info", order, number, cno)
+            plans.append(plan)
+            info = kikan.info(cno)
+            change = yahoo_info_change(first_ship_date(info["ship"]) if info else None, today)
+            key = _yahoo_info_key(change)
+            if change is None:
+                plan.skip = "出荷日なし"
+            elif records.has(K_YINFO, number, key):
+                plan.skip = "送った記録あり"
+            else:
+                plan.ship_date = change.ship_date
+                plan.store_status = change.store_status
+                plan.ship_status = change.ship_status_change
+        if "ship" in steps:
+            plan = Plan("ship", order, number, cno)
+            plans.append(plan)
+            slips = kikan.slips(cno)
+            if not slips:
+                plan.skip = "送り状なし"
+                continue
+            send, rest = yahoo_invoices(slips)
+            sent = records.slips(number)
+            if sent and not sent <= {s.key for s in slips}:
+                plan.skip = "送った後に送り状が変わった"
+                if not records.noticed(number, plan.skip):
+                    result.changed.append({"注文番号": number, "客先注文番号": cno, "理由": plan.skip,
+                                           "詳細": "送った: " + ", ".join(sorted(sent)) + " / 今: "
+                                                   + ", ".join(s.key for s in slips)})
+                    records.add(K_NOTICE, number, cno, tracking=plan.skip, state=STATE_NOTICED, now=now)
+                continue
+            if rest:
+                result.todo.append({"注文番号": number, "客先注文番号": cno,
+                                    "理由": "Yahoo に送れない送り状（3 件目以降・別の配送会社）: "
+                                            + ", ".join(s.key for s in rest)})
+            if all(s.key in sent for s in send):
+                plan.skip = "送り済み"
+                continue
+            plan.slips = send
+            plan.carrier = yahoo_carrier(send[0].carrier)
+            first = send[0].ship_date
+            plan.ship_date = first.strftime("%Y%m%d") if first else None
+            plan.store_status = 5 if first == today else None
+    return plans
+
+
+def _yahoo_info_key(change) -> str:
+    if change is None:
+        return ""
+    return change.ship_date + ("/5" if change.store_status else "")
+
+
+# ---- 監査 ----
+
+def write_audit(path: Path, plans: list[Plan]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=AUDIT_COLUMNS)
+        writer.writeheader()
+        for p in plans:
+            writer.writerow({
+                "処理": p.step, "注文番号": p.number, "客先注文番号": p.customer_no,
+                "扱い": "送る" if p.sends else "送らない",
+                "メモ": p.memo or "", "発送日": p.ship_date or "",
+                "送り状": " ".join(s.key for s in p.slips),
+                "配送会社": p.carrier or " ".join(str(s.carrier) for s in p.slips),
+                "サブステータス": p.substatus or (p.store_status or ""),
+                "理由": p.skip,
+            })
+    print(f"audit {path}")
+
+
+# ---- 実行 ----
+
+def _error(result, records, plan, reason, now, errors: list[int]) -> None:
+    kind = plan.step
+    if not records.errored(kind, plan.number):
+        result.errors.append({"処理": plan.step, "注文番号": plan.number, "客先注文番号": plan.customer_no, "理由": reason})
+    records.add(kind, plan.number, plan.customer_no, state=STATE_ERROR, reason=reason, now=now)
+    errors[0] += 1
+    print(f"error {plan.step} {plan.number} {reason}")
+    if too_many_errors(errors[0]):
+        raise StoreStopped(f"エラーが {errors[0]} 件になったため止めました")
+
+
+def execute_rakuten(plans: list[Plan], rms, records: Records, result: StoreResult, *, now: datetime,
+                    write_tt200=None) -> None:
+    from rakuten_rms import RmsOrderError, Shipping
+
+    errors = [0]
+    for plan in plans:
+        if not plan.sends:
+            continue
+        number, cno = plan.number, plan.customer_no
+        stage = str(plan.order.progress)
+        done = []
+        try:
+            if plan.memo is not None:
+                rms.update_memo(number, plan.memo)
+                records.add(K_MEMO, number, cno, tracking=stage, now=now)
+                done.append("メモ")
+            if plan.ship_date:
+                package = plan.order.packages[0]
+                s = package.shippings[0]
+                rms.update_shipping(number, package.basket_id,
+                                    [Shipping(s.detail_id, s.number, s.company, plan.ship_date)])
+                records.add(K_SHIPDATE, number, cno, tracking=stage, now=now)
+                done.append(f"発送日 {plan.ship_date}")
+            if plan.slips:
+                _send_rakuten_slips(rms, plan, Shipping)
+                for slip in plan.slips:
+                    records.add(K_SLIP, number, cno, tracking=slip.key, now=now)
+                done.append("送り状 " + " ".join(s.key for s in plan.slips))
+            if plan.substatus:
+                rms.update_substatus(number, plan.substatus)
+                done.append(f"サブステータス {plan.substatus}")
+            if plan.step == "info":
+                records.add(K_INFO, number, cno, tracking=stage, now=now)
+                if write_tt200 is not None:
+                    write_tt200(number)
+        except RmsOrderError as exc:
+            _error(result, records, plan, str(exc), now, errors)
+            continue
+        result.updated.append({"処理": plan.step, "注文番号": number, "客先注文番号": cno, "内容": "、".join(done)})
+        print(f"updated {plan.step} {number} {'、'.join(done)}")
+
+
+def _send_rakuten_slips(rms, plan: Plan, Shipping) -> None:
+    """送り状を発送明細へ入れる。RMS ですでに入っている番号は送らない。空の明細から使い、足りなければ足す。"""
+    package = plan.order.packages[0] if plan.order.packages else None
+    if package is None:
+        raise _order_error("送付先（basketId）が無い注文です")
+    existing = {"".join(s.number.split()) for s in package.shippings if s.number}
+    blanks = [s for s in package.shippings if not s.number]
+    models = []
+    for slip in plan.slips:
+        if slip.key in existing:
+            continue
+        ship_date = slip.ship_date.isoformat() if slip.ship_date else ""
+        target = blanks.pop(0) if blanks else None
+        models.append(Shipping(target.detail_id if target else None, slip.key, slip.carrier or CARRIER_OTHER, ship_date))
+    if models:
+        rms.update_shipping(plan.number, package.basket_id, models)
+
+
+def _order_error(message: str):
+    from rakuten_rms import RmsOrderError
+
+    return RmsOrderError(message)
+
+
+def execute_yahoo(plans: list[Plan], api, records: Records, result: StoreResult, *, now: datetime) -> None:
+    from yahoo_orders import YahooOrderError
+
+    errors = [0]
+    for plan in plans:
+        if not plan.sends and not plan.store_status:
+            continue
+        number, cno = plan.number, plan.customer_no
+        ship_date = datetime.strptime(plan.ship_date, "%Y%m%d").date() if plan.ship_date else None
+        try:
+            if plan.step == "info":
+                api.change_order(number, ship_date=ship_date, store_status=plan.store_status)
+                if plan.ship_status:
+                    api.ship_status_processing(number)
+                records.add(K_YINFO, number, cno, tracking=_yahoo_info_key_of(plan), now=now)
+                content = f"出荷日 {plan.ship_date}" + ("・発送待ち・出荷処理中" if plan.ship_status else "")
+            else:
+                api.change_order(number, ship_date=ship_date, store_status=plan.store_status,
+                                 ship_company=plan.carrier, invoices=tuple(s.key for s in plan.slips))
+                for slip in plan.slips:
+                    records.add(K_SLIP, number, cno, tracking=slip.key, now=now)
+                content = f"送り状 {' '.join(s.key for s in plan.slips)}（{plan.carrier}）"
+        except YahooOrderError as exc:
+            _error(result, records, plan, str(exc), now, errors)
+            continue
+        result.updated.append({"処理": plan.step, "注文番号": number, "客先注文番号": cno, "内容": content})
+        print(f"updated {plan.step} {number} {content}")
+
+
+def _yahoo_info_key_of(plan: Plan) -> str:
+    return (plan.ship_date or "") + ("/5" if plan.store_status else "")
+
+
+# ---- 店舗ごとの 1 回分 ----
+
+def run_rakuten(store, rms, kikan, records: Records, *, now: datetime, steps, order: str | None, dry_run: bool,
+                audit_path: Path, write_tt200=None) -> StoreResult:
+    from rakuten_rms import NO_SUBSTATUS, RmsStop
+
+    result = StoreResult(store.name, store.label)
+    today = now.date()
+    try:
+        result.expiry = rms.license_expiry()
+        if result.expiry <= now:
+            raise StoreStopped(f"licenseKey の期限が切れています（{result.expiry:%Y-%m-%d %H:%M}）")
+        start = now - LOOKBACK
+        searches = {
+            "info": [([PROGRESS_WAIT_CONFIRM], [NO_SUBSTATUS]), ([PROGRESS_WAIT_SHIP], [NO_SUBSTATUS])],
+            "thanks": [([PROGRESS_WAIT_SHIP], [store.substatus_thanks])],
+            "ship": [([PROGRESS_WAIT_SHIP], [store.substatus_ship_todo])],
+        }
+        numbers_by_step = {}
+        for step in STEPS:
+            if step not in steps:
+                continue
+            numbers = []
+            for progresses, subs in searches[step]:
+                numbers += rms.search_orders(progresses, subs, start, now)
+            if order:
+                numbers = [n for n in numbers if n == order]
+            numbers_by_step[step] = list(dict.fromkeys(numbers))
+        all_numbers = list(dict.fromkeys(n for ns in numbers_by_step.values() for n in ns))
+        orders = {o.number: o for o in rms.get_orders(all_numbers)} if all_numbers else {}
+        orders_by_step = {step: [orders[n] for n in ns if n in orders] for step, ns in numbers_by_step.items()}
+        if "info" in orders_by_step:
+            orders_by_step["info"] = [o for o in orders_by_step["info"]
+                                      if is_info_target(o.progress, o.substatus_id, o.memo)]
+        print(f"{store.name} 対象 " + " ".join(f"{s}={len(v)}" for s, v in orders_by_step.items()))
+        plans = plan_rakuten(store, orders_by_step, kikan, records, result, today=today, now=now)
+        if plans:
+            write_audit(audit_path, plans)
+        _print_plans(plans)
+        if not dry_run:
+            execute_rakuten(plans, rms, records, result, now=now, write_tt200=write_tt200)
+        else:
+            _dry_updates(result, plans)
+    except (RmsStop, StoreStopped) as exc:
+        result.stopped = str(exc)
+        print(f"stop {store.name} {exc}")
+    return result
+
+
+def run_yahoo(store, api, kikan, records: Records, *, now: datetime, steps, order: str | None, dry_run: bool,
+              audit_path: Path) -> StoreResult:
+    from yahoo_orders import YahooStop
+
+    result = StoreResult(store.name, store.label)
+    today = now.date()
+    try:
+        orders = api.list_orders(1, now - LOOKBACK, now)
+        if order:
+            orders = [o for o in orders if o.order_id == order]
+        print(f"{store.name} 対象 {len(orders)}")
+        plans = plan_yahoo(store, orders, kikan, records, result, steps, today=today, now=now)
+        if plans:
+            write_audit(audit_path, plans)
+        _print_plans(plans)
+        if not dry_run:
+            execute_yahoo(plans, api, records, result, now=now)
+        else:
+            _dry_updates(result, plans)
+    except (YahooStop, StoreStopped) as exc:
+        result.stopped = str(exc)
+        print(f"stop {store.name} {exc}")
+    return result
+
+
+def _print_plans(plans: list[Plan]) -> None:
+    for p in plans:
+        if p.sends or p.store_status:
+            print(f"  送る {p.step} {p.number} メモ={'あり' if p.memo else '-'} 発送日={p.ship_date or '-'} "
+                  f"送り状={' '.join(s.key for s in p.slips) or '-'} サブステータス={p.substatus or '-'}")
+        else:
+            print(f"  送らない {p.step} {p.number} {p.skip}")
+
+
+def _dry_updates(result: StoreResult, plans: list[Plan]) -> None:
+    for p in plans:
+        if p.sends or p.store_status:
+            content = "、".join(x for x in (
+                "メモ" if p.memo else "", f"発送日 {p.ship_date}" if p.ship_date else "",
+                "送り状 " + " ".join(s.key for s in p.slips) if p.slips else "",
+                f"サブステータス {p.substatus}" if p.substatus else "",
+                f"ストアステータス {p.store_status}" if p.store_status else "") if x)
+            result.updated.append({"処理": p.step, "注文番号": p.number, "客先注文番号": p.customer_no, "内容": content})
+
+
+# ---- 起動 ----
+
+def parse_args(args: list[str]) -> dict:
+    opts = {"stores": list(ALL_STORES), "steps": list(STEPS), "dry_run": False, "order": None}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--dry-run":
+            opts["dry_run"] = True
+        elif a in ("--store", "--only", "--order"):
+            if i + 1 >= len(args):
+                raise SystemExit(f"{a} の値がありません")
+            value = args[i + 1].strip()
+            i += 1
+            if a == "--store":
+                opts["stores"] = list(ALL_STORES) if value == "all" else [get_store(value).name]
+            elif a == "--only":
+                if value not in STEPS:
+                    raise SystemExit(f"--only は {' / '.join(STEPS)} のどれか: {value}")
+                opts["steps"] = [value]
+            else:
+                opts["order"] = value
+        else:
+            raise SystemExit(f"知らない引数: {a}")
+        i += 1
+    return opts
+
+
+class Lock:
+    """同じ時刻に 2 つ動かないためのファイル。古すぎるもの（前の回が落ちた）は消して進む。"""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.held = False
+
+    def acquire(self, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists() and now - self.path.stat().st_mtime > LOCK_STALE.total_seconds():
+            self.path.unlink(missing_ok=True)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        self.held = True
+        return True
+
+    def release(self) -> None:
+        if self.held:
+            self.path.unlink(missing_ok=True)
+            self.held = False
+
+
+def main(argv=None) -> int:
+    """画面に出す内容を、output/rakuten_order/logs/ にも書く。"""
+    from amazon_ship_confirm import _open_log, _Tee
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    output_dir = ROOT / "output" / "rakuten_order"
+    log = _open_log(output_dir / "logs")
+    console_out, console_err = sys.stdout, sys.stderr
+    sys.stdout = _Tee(console_out, log)
+    sys.stderr = _Tee(console_err, log)
+    try:
+        print(f"start {datetime.now():%Y-%m-%d %H:%M:%S} args {' '.join(args)}")
+        code = _main(args, output_dir)
+        print(f"exit {code}")
+        return code
+    finally:
+        sys.stdout, sys.stderr = console_out, console_err
+        if log is not None:
+            log.close()
+
+
+def _main(args: list[str], output_dir: Path) -> int:
+    from amazon_ship_confirm import _public_reason
+
+    try:
+        opts = parse_args(args)
+    except SystemExit as exc:
+        print(exc.code)
+        return 1
+    now = datetime.now().replace(microsecond=0)
+    try:
+        from business_day import closed_reason, is_company_closed
+
+        reason = closed_reason(now.date(), is_company_closed)
+    except (Exception, SystemExit) as exc:
+        reason = None
+        print(f"休業日を読めませんでした。続けます: {_public_reason(exc)}")
+    if reason and not opts["order"]:
+        print(f"休業日（{reason}）のため何もしません")
+        return 0
+    lock = Lock(output_dir / "run.lock")
+    if not lock.acquire():
+        print("前の回がまだ動いているため、何もせず終わります")
+        return 0
+    try:
+        results = _run_stores(opts, output_dir, now)
+    finally:
+        lock.release()
+    _notify(results, opts["dry_run"], output_dir, now)
+    return 1 if any(r.stopped for r in results) else 0
+
+
+def _run_stores(opts: dict, output_dir: Path, now: datetime) -> list[StoreResult]:
+    from amazon_ship_confirm import _public_reason
+
+    dry_run = opts["dry_run"]
+    stamp = now.strftime("%Y%m%d_%H%M%S")
+    results: list[StoreResult] = []
+    connection = writer = None
+    try:
+        import rakuten_source as source
+
+        config = source.load_config()
+        connection = source.connect(config)
+        cursor = connection.cursor()
+    except (Exception, SystemExit) as exc:
+        reason = "PandoraDB に接続できません: " + _public_reason(exc)
+        return [StoreResult(n, get_store(n).label, stopped=reason) for n in opts["stores"]]
+
+    def tt200(number: str) -> None:
+        nonlocal writer
+        if writer is None:
+            writer = source.connect(config, readonly=False)
+        source.write_tt200(writer, number, datetime.now())
+
+    try:
+        for name in opts["stores"]:
+            store = get_store(name)
+            store_dir = output_dir / store.name
+            records = Records(store_dir / "sent.csv", dry_run=dry_run)
+            audit = store_dir / f"audit_{stamp}.csv"
+            kikan = Kikan(cursor, store.customer_cd, now.date())
+            try:
+                if store.kind == "rakuten":
+                    from rakuten_rms import Rms, load_secret
+
+                    secret = load_secret(store.secret_file)
+                    rms = Rms(secret["service_secret"], secret["license_key"])
+                    results.append(run_rakuten(store, rms, kikan, records, now=now, steps=opts["steps"],
+                                               order=opts["order"], dry_run=dry_run, audit_path=audit,
+                                               write_tt200=None if dry_run else tt200))
+                else:
+                    from yahoo_orders import Yahoo, load_config
+
+                    yconfig, ypath = load_config()
+                    api = Yahoo(yconfig, ypath)
+                    steps = [s for s in opts["steps"] if s != "thanks"]
+                    results.append(run_yahoo(store, api, kikan, records, now=now, steps=steps,
+                                             order=opts["order"], dry_run=dry_run, audit_path=audit))
+            except (Exception, SystemExit) as exc:  # 1 店舗の異常でほかの店舗を止めない
+                results.append(StoreResult(store.name, store.label, stopped=_public_reason(exc)))
+                print(f"stop {store.name} {_public_reason(exc)}")
+    finally:
+        for c in (connection, writer):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return results
+
+
+def _notify(results: list[StoreResult], dry_run: bool, output_dir: Path, now: datetime) -> None:
+    from amazon_ship_confirm import _public_reason, deliver
+    from rakuten_order_notify import DailyState, build_notices
+
+    try:
+        state = DailyState(output_dir / "notify_state.json")
+        notices = []
+        for r in results:
+            notices += build_notices(r, now=now, state=state, dry_run=dry_run)
+        deliver(notices, dry_run=dry_run, output_dir=output_dir, post=_post)
+        if not dry_run:
+            state.save()
+    except (Exception, SystemExit) as exc:  # 通知の失敗で、更新の結果（終了コード）は変えない
+        print(f"通知を作れませんでした: {_public_reason(exc)}")
+
+
+def _post(notice: dict) -> None:
+    """Amazon・メルカリの出荷通知と同じ部屋に送る（計画の確認事項。導入前に決める）。"""
+    from notify_chatwork import load_config, post_chatwork
+    from secrets_dir import config_path
+
+    post_chatwork(load_config(config_path("chatwork_ship.json")), notice)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

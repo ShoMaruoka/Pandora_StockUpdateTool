@@ -8,6 +8,7 @@
     py -3 tools/build_exe.py cart_watch             dist/cart_watch.exe（カート喪失・利益判定の深夜の取得）
     py -3 tools/build_exe.py nightly_mercari        dist/nightly_mercari.exe（メルカリ在庫更新）
     py -3 tools/build_exe.py mercari_ship_confirm   dist/mercari_ship_confirm.exe（メルカリ出荷通知）
+    py -3 tools/build_exe.py rakuten_order_update   dist/rakuten_order_update.exe（楽天・Yahoo 注文更新）
 
 ビルドの前にテストを流し、失敗したら exe は作らない。
 """
@@ -119,6 +120,23 @@ MERCARI_SHIP_HIDDEN = (
     "wholesale_stock",
     "pyodbc",
 )
+# 楽天・Yahoo 注文更新で、関数の中で読み込むモジュール。
+RAKUTEN_ORDER_HIDDEN = (
+    "amazon_ship_confirm",
+    "business_day",
+    "notify_chatwork",
+    "rakuten_order_notify",
+    "rakuten_rms",
+    "rakuten_rules",
+    "rakuten_source",
+    "rakuten_stores",
+    "ship_notify",
+    "ship_sent",
+    "wholesale_stock",
+    "yahoo_orders",
+    "jpholiday",
+    "pyodbc",
+)
 TARGETS = {
     "nightly_amazon": {"script": "nightly_amazon.py", "hidden": HIDDEN},
     "amazon_ship_confirm": {"script": "amazon_ship_confirm.py", "hidden": SHIP_HIDDEN},
@@ -128,6 +146,7 @@ TARGETS = {
     "cart_watch": {"script": "cart_watch.py", "hidden": CART_HIDDEN},
     "nightly_mercari": {"script": "nightly_mercari.py", "hidden": MERCARI_HIDDEN},
     "mercari_ship_confirm": {"script": "mercari_ship_confirm.py", "hidden": MERCARI_SHIP_HIDDEN},
+    "rakuten_order_update": {"script": "rakuten_order_update.py", "hidden": RAKUTEN_ORDER_HIDDEN},
 }
 DEFAULT = "nightly_amazon"
 REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")
