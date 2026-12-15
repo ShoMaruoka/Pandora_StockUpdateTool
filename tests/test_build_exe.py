@@ -134,6 +134,19 @@ class TargetsTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNotNone(importlib.util.find_spec(name))
 
+    def test_rakuten_order_update_exe(self) -> None:
+        import importlib.util
+
+        command = build_exe.pyinstaller_command("rakuten_order_update")
+        self.assertTrue(command[-1].endswith("rakuten_order_update.py"))
+        hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
+        for module in ("rakuten_rms", "rakuten_source", "yahoo_orders", "rakuten_order_notify", "business_day",
+                       "amazon_ship_confirm", "ship_sent", "notify_chatwork", "pyodbc"):
+            self.assertIn(module, hidden)
+        for name in build_exe.RAKUTEN_ORDER_HIDDEN:
+            with self.subTest(name=name):
+                self.assertIsNotNone(importlib.util.find_spec(name))
+
     def test_unknown_name_is_refused(self) -> None:
         self.assertEqual(build_exe.main(["unknown_tool"]), 1)
 
