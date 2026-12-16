@@ -64,6 +64,24 @@ class Costs(unittest.TestCase):
         self.assertIn("?", cursor.calls[0][0])
         self.assertNotIn("465370", cursor.calls[0][0])  # 値は SQL に埋め込まない
 
+    def test_registered_quantity(self):
+        # 2026-12-16 担当者決定（PANDORA HUB Ver2.1 の H1）: 出荷単位数が 2 以上の 9 SKU は登録した数量で計算する
+        jelly = ["373366", "373370", "373371", "373372", "427113", "493561"]
+        items = {code: (D(92), 662, D(8)) for code in jelly + ["427114"]}
+        items["494592"] = (D(650), 1, D(10))
+        items["530332"] = (D(520), 1, D(8))
+        expected = {**{sku: 2208 for sku in jelly}, "427114x24": 2208, "494592": 650, "530332x4": 2080}
+        costs = read_costs(FakeCursor(items=items), list(expected))
+        for sku, amount in expected.items():
+            with self.subTest(sku=sku):
+                (cost, quantity, _maker), = costs[sku]["parts"]
+                self.assertEqual(cost * quantity, D(amount))
+
+    def test_registered_quantity_is_per_sku(self):
+        # 登録は SKU の完全一致。同じ商品の別の SKU（登録なし）は、今までどおり x数字 だけを見る
+        costs = read_costs(FakeCursor(items={"373366": (D(92), 662, D(8))}), ["373366x2"])
+        self.assertEqual(costs["373366x2"]["parts"], [(D(92), 2, 662)])
+
     def test_estimate(self):
         cursor = FakeCursor(estimates={"2046513": [("4901577033285", 1, D(127), 1, D(8), D(120)), ("4901577033292", 2, D(127), 806, D(8), D(120))]})
         cost = read_costs(cursor, ["2046513"])["2046513"]

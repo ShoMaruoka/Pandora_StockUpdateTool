@@ -2,6 +2,7 @@
 
 SKU の決め方（仕様「対象と照合」、2026-12-10 担当者決定）:
 - `WebCD` と `WebCDxN` は T410商品.WebCD。原価は 原単価 × N ÷ メーカーの除数
+- 出荷単位数が 2 以上の商品は、COST_QUANTITIES に登録した数量を N の代わりに使う（2026-12-16 担当者決定）
 - 商品マスタに無い数字の SKU は見積番号（T720見積）。原価は T721見積明細 の区分 1・2・5 の商品行
   （「送料」「送料サービス」の行を除く）を、商品マスタの今の原単価で足す。除数は構成商品ごと
 - `/` を含む SKU、どちらにも無い SKU は判定不可
@@ -20,6 +21,21 @@ CHUNK = 1000
 SKU = re.compile(r"^(\d+)(?:[xX](\d+))?$")
 SHIPPING_ITEMS = ("0020000000000", "0011000000000")  # 見積明細の「送料」「送料サービス」
 ESTIMATE_KINDS = ("1", "2", "5")
+
+# 原価計算の数量（SKU の完全一致 → 1 販売単位に入っている、原単価の単位の数）。
+# 商品マスタの出荷単位数は卸の出荷の単位で、売る数とは限らないため、担当者が決めた値を登録する
+# （2026-12-16 担当者決定。docs/PANDORA_HUB_Ver2.1_確認事項.md の H1）。x数字 とは掛け合わせない。
+COST_QUANTITIES = {
+    "373366": 24,
+    "373370": 24,
+    "373371": 24,
+    "373372": 24,
+    "427113": 24,
+    "493561": 24,
+    "427114x24": 24,
+    "494592": 1,
+    "530332x4": 4,
+}
 
 ITEM_SQL = """
 SELECT CAST(p.WebCD AS varchar(20)), p.原単価, p.MAKERCD, t.税率
@@ -88,6 +104,7 @@ def read_costs(cursor, skus) -> dict[str, dict]:
         code, count = part
         if code in items:
             cost, maker, rate = items[code]
+            count = COST_QUANTITIES.get(sku, count)
             reason = "原単価が無い" if cost is None else ("商品マスタの原単価が 0" if cost <= 0 else None)
             found[sku] = {"kind": "商品", "code": code, "parts": [(cost, count, maker)], "tax_rate": rate, "reason": reason, "note": None}
         elif code in estimates:
