@@ -98,6 +98,12 @@ class DailyTest(Base):
         self.assertIn("残り 13 日", first[0]["message"])
         self.assertEqual(build_notices(result(expiry=near), now=now.replace(hour=9, minute=30), state=self.state), [])
 
+    def test_auth_warning_once_a_day(self):
+        build_notices(result(auth_warning="残り 7 日です"), now=MORNING, state=self.state, dry_run=True)
+        first = build_notices(result(auth_warning="残り 7 日です"), now=MORNING, state=self.state)
+        self.assertEqual([n["message"] for n in first], ["[楽天注文更新][パンドラ] 残り 7 日です"])
+        self.assertEqual(build_notices(result(auth_warning="残り 7 日です"), now=EVENING, state=self.state), [])
+
     def test_expiry_far_no_warning(self):
         self.assertEqual(build_notices(result(expiry=datetime(2027, 2, 24, 23, 59, 59)), now=MORNING, state=self.state), [])
 

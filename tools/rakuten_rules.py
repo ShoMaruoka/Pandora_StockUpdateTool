@@ -97,6 +97,34 @@ def build_memo(kikan_memo: str, current_memo: str | None) -> str:
     return memo
 
 
+RMS_MEMO_MAX = 1000  # updateOrderMemo の memo は全角・半角にかかわらず 1,000 文字以下（2026-12-15 資料で確認）
+MEMO_JOIN = "　"  # 注残警告のメモを足すときの区切り（全角空白）
+
+
+def clean_memo(text: str) -> str:
+    """RMS が断る機種依存文字のうち、今のツールと同じものを置き換える。"""
+    for old, new in MEMO_REPLACE:
+        text = text.replace(old, new)
+    return text
+
+
+def append_memo(current: str | None, add: str) -> str | None:
+    """注残警告のメモを今のひとことメモの後ろに足す（No.51。docs/注残警告_RMSメモ_仕様.md）。
+
+    もう今のメモの最後に同じメモがあれば今のメモのまま（やり直しで二重に足さない）。
+    1,000 文字を超えるなら None（送らない）。"""
+    current = (current or "").rstrip()
+    add = clean_memo((add or "").strip())
+    if not add:
+        return current
+    if current.endswith(add):
+        return current
+    memo = f"{current}{MEMO_JOIN}{add}" if current else add
+    if len(memo) > RMS_MEMO_MAX:
+        return None
+    return memo
+
+
 def ship_dates(kikan_ship) -> list[date]:
     """TT403 の出荷日（受注ごとの日時を全角空白でつないだもの）の日付をすべて。読めないものは飛ばす。"""
     days = []

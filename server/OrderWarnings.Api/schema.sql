@@ -35,3 +35,18 @@ CREATE TABLE IF NOT EXISTS warning_event (
     memo TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_warning_event_warning ON warning_event (warning_id);
+-- 消し込みのメモを RMS のひとことメモに書く送る待ち（docs/注残警告_RMSメモ_仕様.md「保存」）。API が足し、rakuten_order_update が送る。
+-- created_at は消し込んだ warning.resolved_at と同じ値（画面で行と結び付ける）。
+CREATE TABLE IF NOT EXISTS rms_memo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_ref TEXT NOT NULL,
+    memo TEXT NOT NULL,
+    user_id INTEGER REFERENCES app_user (id),
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'error', 'canceled', 'skipped')),
+    sent_at TEXT,
+    tries INTEGER NOT NULL DEFAULT 0,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_rms_memo_status ON rms_memo (status, id);
+CREATE INDEX IF NOT EXISTS ix_rms_memo_order ON rms_memo (order_ref);

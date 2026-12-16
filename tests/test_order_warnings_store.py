@@ -90,6 +90,32 @@ class StoreTest(unittest.TestCase):
             conn.commit()
         self.assertEqual(self.query("SELECT COUNT(*) FROM warning")[0][0], 2)
 
+    def test_rms_memo_added_to_existing_database(self) -> None:
+        """No.46 の表だけがある DB を開くと rms_memo が足され、既存の行はそのまま（No.51）。"""
+        old_schema = SCHEMA[: SCHEMA.index("-- 消し込みのメモを RMS")]
+        self.db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(old_schema)
+            conn.execute("INSERT INTO warning (imported_at, csv_name, category) VALUES ('2026-12-11 09:00:00', 'a.csv', '引当')")
+            conn.commit()
+        save(self.db, ROWS[:1], "b.csv", NOW)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM warning")[0][0], 2)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM rms_memo")[0][0], 0)
+        with self.assertRaises(sqlite3.IntegrityError):  # status は決まった値だけ
+            with closing(sqlite3.connect(self.db)) as conn:
+                conn.execute("INSERT INTO rms_memo (order_ref, memo, created_at, status) VALUES ('x', 'm', 'now', 'done')")
+
+    def test_purge_removes_finished_rms_memo_only(self) -> None:
+        save(self.db, ROWS[:1], "a.csv", NOW)
+        old = (NOW - KEEP_DONE - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        with closing(sqlite3.connect(self.db)) as conn:
+            for status in ("pending", "sent", "error", "canceled", "skipped"):
+                conn.execute("INSERT INTO rms_memo (order_ref, memo, created_at, status) VALUES ('x', 'm', ?, ?)", (old, status))
+            conn.commit()
+            purge(conn, NOW)
+            conn.commit()
+        self.assertEqual(sorted(r[0] for r in self.query("SELECT status FROM rms_memo")), ["error", "pending"])
+
     def test_empty_rows_do_not_touch_the_file(self) -> None:
         self.assertEqual(save(self.db, [], "a.csv", NOW), 0)
         self.assertFalse(self.db.exists())

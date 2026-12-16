@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -303,6 +304,16 @@ class RakutenRunTest(Base):
         self.assertEqual([c[0] for c in rms.calls], ["substatus"])
 
 
+    def test_info_memo_over_limit_not_sent_and_noticed_once(self):
+        """基幹のメモと合わせて 1,000 文字を超える注文は ② を送らず、一度だけ知らせる（No.51 Task 6）。"""
+        o = rorder("0000000001", memo="■" + "a" * 990)
+        rms = FakeRms({(300, -1): [o.number]}, [o])
+        kikan = FakeKikan(info={"0000000001": {"ship": "", "memo": "基幹のメモ 12345"}})
+        result = self.run_rakuten(rms, kikan, steps=["info"])
+        self.assertEqual(rms.calls, [])
+        self.assertEqual(result.changed[0]["理由"], "ひとことメモが 1,000 文字を超える")
+        self.assertEqual(self.run_rakuten(rms, kikan, steps=["info"]).changed, [])
+
 class FakeYahoo:
     def __init__(self, orders):
         self.orders = orders
@@ -377,9 +388,21 @@ class ArgsLockTest(Base):
         self.assertEqual(up.parse_args([])["stores"], ["pandora", "pandoraplus", "lifeplaza", "yahoo"])
         o = up.parse_args(["--store", "lifeplaza", "--only", "ship", "--dry-run", "--order", "242335-1"])
         self.assertEqual((o["stores"], o["steps"], o["dry_run"], o["order"]), (["lifeplaza"], ["ship"], True, "242335-1"))
+        self.assertEqual(up.parse_args([])["steps"], ["memo", "info", "thanks", "ship"])
+        self.assertEqual(up.parse_args(["--only", "memo"])["steps"], ["memo"])
         for bad in (["--only", "x"], ["--store", "uptown"], ["--zzz"], ["--order"]):
             with self.assertRaises(SystemExit):
                 up.parse_args(bad)
+
+    def test_yahoo_auth_does_not_open_log(self):
+        with mock.patch("yahoo_orders.reauthorize") as auth, mock.patch("amazon_ship_confirm._open_log") as log, \
+                mock.patch("builtins.print"):
+            self.assertEqual(up.main(["--yahoo-auth"]), 0)
+            self.assertEqual(up.main(["--yahoo-auth", "--dry-run"]), 1)
+            auth.side_effect = KeyboardInterrupt
+            self.assertEqual(up.main(["--yahoo-auth"]), 1)
+        self.assertEqual(auth.call_count, 2)
+        log.assert_not_called()
 
     def test_lock(self):
         path = self.dir / "run.lock"

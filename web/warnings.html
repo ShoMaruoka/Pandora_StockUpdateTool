@@ -91,12 +91,13 @@ dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-item
 <button id="reopen" class="danger" disabled>選んだ行を戻す</button>
 <button id="clearSelection" class="secondary" disabled>選択を外す</button>
 </div>
+<p class="muted rms-note">楽天の受注は、メモを書いて済みにすると、このメモを RMS のひとことメモの後ろに書き足します（5 分ほどで反映）。</p>
 <p id="actionMsg" class="msg" role="status" aria-live="polite" hidden></p>
 </section>
 
 <section class="panel">
 <div class="scroll"><table>
-<thead><tr><th><input type="checkbox" id="checkAll" aria-label="表示している行をすべて選ぶ"></th><th>取込日時</th><th>区分</th><th>受注番号</th><th>注文番号</th><th>明細</th><th>WebCD</th><th>内容</th><th>状態</th><th>処理者</th><th>処理日時</th><th>メモ</th><th>操作</th></tr></thead>
+<thead><tr><th><input type="checkbox" id="checkAll" aria-label="表示している行をすべて選ぶ"></th><th>取込日時</th><th>区分</th><th>受注番号</th><th>注文番号</th><th>明細</th><th>WebCD</th><th>内容</th><th>状態</th><th>処理者</th><th>処理日時</th><th>メモ</th><th>RMS</th><th>操作</th></tr></thead>
 <tbody id="body"></tbody>
 </table></div>
 <p id="emptyMsg" class="muted" hidden>表示する警告はありません。</p>
@@ -285,6 +286,15 @@ function renderCategories(counts) {
   select.value = current;
 }
 
+// RMS のひとことメモに書いたか（No.51。docs/注残警告_RMSメモ_仕様.md）
+const RMS_NAMES = {pending: "送る待ち", sent: "送った", error: "エラー（やり直す）", canceled: "取り消した", skipped: "送らない"};
+function rmsText(w) {
+  if (!w.rmsStatus) return "";
+  const name = RMS_NAMES[w.rmsStatus] || w.rmsStatus;
+  if (w.rmsStatus === "sent") return name + (w.rmsSentAt ? " " + w.rmsSentAt : "");
+  return name + (w.rmsReason ? "（" + w.rmsReason + "）" : "");
+}
+
 function renderRows() {
   const body = el("body");
   body.replaceChildren();
@@ -310,6 +320,7 @@ function renderRows() {
     td(row, w.resolvedBy || "", "nowrap");
     td(row, w.resolvedAt || "", "nowrap");
     td(row, w.memo || "", "memo");
+    td(row, rmsText(w), "memo");
     const ops = td(row, "", "nowrap");
     if (w.orderNo) {
       const same = document.createElement("button");
@@ -393,6 +404,7 @@ el("resolve").addEventListener("click", async () => {
     const lines = [result.resolved.length + " 行を済みにしました。"];
     for (const a of result.alreadyDone) lines.push("ID " + a.id + " はすでに " + (a.by || "（不明）") + " が " + (a.at || "") + " に済みにしていました。");
     if (result.notFound.length) lines.push(result.notFound.length + " 行は見つかりませんでした（消えた可能性があります）。");
+    if (result.rmsQueued) lines.push("楽天の " + result.rmsQueued + " 件の受注は、メモを RMS のひとことメモに書き足します（5 分ほどで反映）。");
     showMsg("actionMsg", lines.join("\n"), result.alreadyDone.length > 0 || result.notFound.length > 0);
     el("memo").value = "";
     state.selected.clear();
@@ -408,7 +420,10 @@ el("reopen").addEventListener("click", async () => {
   if (!confirm(ids.length + " 行を未処理に戻します。処理者・日時・メモは消えます（履歴には残ります）。よろしいですか？")) return;
   try {
     const result = await api("/warnings/reopen", {ids, userId: state.user.id});
-    showMsg("actionMsg", result.reopened.length + " 行を未処理に戻しました。", false);
+    const lines = [result.reopened.length + " 行を未処理に戻しました。"];
+    const kept = result.rmsKept || [];
+    if (kept.length) lines.push("次の注文は、もう RMS のひとことメモに書いてあります。RMS には書いたままです（直すときは RMS の画面で）: " + kept.join("、"));
+    showMsg("actionMsg", lines.join("\n"), kept.length > 0);
     state.selected.clear();
   } catch (e) {
     if (!handleUserError(e)) showMsg("actionMsg", e.message, true);

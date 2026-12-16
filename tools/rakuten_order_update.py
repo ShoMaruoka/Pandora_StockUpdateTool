@@ -5,8 +5,11 @@
     py -3 tools/rakuten_order_update.py --only ship              1 つの処理だけ（info / thanks / ship）
     py -3 tools/rakuten_order_update.py --dry-run                読むだけ。送る予定を監査 CSV と画面に出す
     py -3 tools/rakuten_order_update.py --order 210619-20261215-0300827268   1 注文だけ
+    py -3 tools/rakuten_order_update.py --only memo              注残警告のメモを RMS に送るだけ（5 分ごとのタスク）
+    py -3 tools/rakuten_order_update.py --yahoo-auth             Yahoo を認可し直す（4 週間ごとに人が動かす。ほかの引数は付けない）
 
 仕様: docs/楽天注文更新_仕様.md、実装計画: docs/楽天注文更新_実装計画.md
+注残警告のメモ（No.51）: docs/注残警告_RMSメモ_仕様.md、docs/注残警告_RMSメモ_実装計画.md
 """
 from __future__ import annotations
 
@@ -26,9 +29,11 @@ from rakuten_rules import (  # noqa: E402
     FLAG_NEKOPOS,
     PROGRESS_WAIT_CONFIRM,
     PROGRESS_WAIT_SHIP,
+    RMS_MEMO_MAX,
     SUB_DONE,
     SUB_TODO,
     Slip,
+    append_memo,
     build_memo,
     decide_ship,
     decide_thanks,
@@ -48,6 +53,7 @@ from secrets_dir import app_root  # noqa: E402
 
 ROOT = app_root()
 STEPS = ("info", "thanks", "ship")
+STEP_MEMO = "memo"  # 注残警告のメモを RMS のひとことメモに書き足す（No.51）。通常の回は ② の前、--only memo は 5 分ごと
 LOOKBACK = timedelta(days=30)
 LOCK_STALE = timedelta(minutes=70)  # タスクの「停止するまでの時間」1 時間より少し長く
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -222,6 +228,14 @@ def plan_rakuten(store, orders_by_step: dict, kikan, records: Records, result: S
                     plan.skip = "基幹に受注が無い"
                     continue
                 memo = build_memo(info["memo"], order.memo)
+                if len(memo) > RMS_MEMO_MAX:
+                    # RMS は 1,000 文字を超えるメモを断る。② を丸ごと送らずに一度だけ知らせる（No.51 Task 6）
+                    plan.skip = reason = "ひとことメモが 1,000 文字を超える"
+                    if not records.noticed(number, reason):
+                        result.changed.append({"注文番号": number, "客先注文番号": cno, "理由": reason,
+                                               "詳細": f"基幹のメモと今のメモを合わせて {len(memo)} 文字。管理画面でメモを短くしてください"})
+                        records.add(K_NOTICE, number, cno, tracking=reason, state=STATE_NOTICED, now=now)
+                    continue
                 if not records.has(K_MEMO, number, stage) and memo != order.memo and not _starts_with(order.memo, info["memo"]):
                     plan.memo = memo
                 if not records.has(K_SHIPDATE, number, stage) and order.packages and order.packages[0].shippings:
@@ -492,7 +506,7 @@ def _yahoo_info_key_of(plan: Plan) -> str:
 # ---- 店舗ごとの 1 回分 ----
 
 def run_rakuten(store, rms, kikan, records: Records, *, now: datetime, steps, order: str | None, dry_run: bool,
-                audit_path: Path, write_tt200=None) -> StoreResult:
+                audit_path: Path, write_tt200=None, memos=None) -> StoreResult:
     from rakuten_rms import NO_SUBSTATUS, RmsStop
 
     result = StoreResult(store.name, store.label)
@@ -501,6 +515,9 @@ def run_rakuten(store, rms, kikan, records: Records, *, now: datetime, steps, or
         result.expiry = rms.license_expiry()
         if result.expiry <= now:
             raise StoreStopped(f"licenseKey の期限が切れています（{result.expiry:%Y-%m-%d %H:%M}）")
+        if memos is not None and STEP_MEMO in steps:
+            send_memos(store, rms, memos, result, now=now, order=order, dry_run=dry_run,
+                       audit_path=audit_path.with_name(audit_path.name.replace("audit_", "audit_memo_")))
         start = now - LOOKBACK
         searches = {
             "info": [([PROGRESS_WAIT_CONFIRM], [NO_SUBSTATUS]), ([PROGRESS_WAIT_SHIP], [NO_SUBSTATUS])],
@@ -533,6 +550,87 @@ def run_rakuten(store, rms, kikan, records: Records, *, now: datetime, steps, or
         else:
             _dry_updates(result, plans)
     except (RmsStop, StoreStopped) as exc:
+        result.stopped = str(exc)
+        print(f"stop {store.name} {exc}")
+    return result
+
+
+def send_memos(store, rms, memos, result: StoreResult, *, now: datetime, order: str | None, dry_run: bool,
+               audit_path: Path) -> None:
+    """注残警告のメモを、今のひとことメモの後ろに書き足す（No.51。docs/注残警告_RMSメモ_仕様.md）。
+
+    RMS に注文が無い・1,000 文字を超える・RMS に断られた（不正文字など）は送らない（skipped）にして知らせる。
+    通信・5xx・認証のエラー（RmsStop）は error にして次の回にやり直し、MAX_TRIES 回目で送らないにして知らせる。"""
+    from rakuten_rms import RmsOrderError, RmsStop
+    from rms_memo_queue import ERROR, MAX_TRIES, SENT, SKIPPED
+
+    jobs = memos.for_prefix(store.order_prefix)
+    if order:
+        jobs = [j for j in jobs if j.order_ref == order]
+    if not jobs:
+        return
+    print(f"{store.name} 対象 memo={len(jobs)}")
+    audit: list[Plan] = []
+
+    def skip(job, reason: str, customer_no: str) -> None:
+        memos.mark(job, SKIPPED, now, reason)
+        result.errors.append({"処理": STEP_MEMO, "注文番号": job.order_ref, "客先注文番号": customer_no,
+                              "理由": "注残警告のメモを送りません: " + reason})
+        audit.append(Plan(STEP_MEMO, None, job.order_ref, customer_no, memo=job.memo, skip=reason))
+        print(f"  送らない memo {job.order_ref} {reason}")
+
+    job = None
+    try:
+        orders = {o.number: o for o in rms.get_orders(list(dict.fromkeys(j.order_ref for j in jobs)))}
+        texts = {n: o.memo for n, o in orders.items()}  # 同じ注文の 2 件目は、足した後のメモに足す
+        for job in jobs:
+            customer_no = customer_order_no(store, job.order_ref)
+            current = orders.get(job.order_ref)
+            if current is None:
+                skip(job, "RMS に注文がありません", customer_no)
+                continue
+            memo = append_memo(texts[job.order_ref], job.memo)
+            if memo is None:
+                skip(job, "ひとことメモが 1,000 文字を超える", customer_no)
+                continue
+            if memo == (texts[job.order_ref] or "").rstrip():
+                memos.mark(job, SENT, now, "もう書いてあった", tried=False)  # 前の回の途中で止まった分
+                print(f"  送らない memo {job.order_ref} もう書いてあった")
+                continue
+            audit.append(Plan(STEP_MEMO, current, job.order_ref, customer_no, memo=memo))
+            print(f"  送る memo {job.order_ref}")
+            if not dry_run:
+                try:
+                    rms.update_memo(job.order_ref, memo)
+                except RmsOrderError as exc:
+                    audit.pop()
+                    skip(job, f"RMS に断られました: {exc}", customer_no)
+                    continue
+                memos.mark(job, SENT, now)
+            texts[job.order_ref] = memo
+            result.updated.append({"処理": STEP_MEMO, "注文番号": job.order_ref, "客先注文番号": customer_no,
+                                   "内容": "メモを書き足す: " + job.memo})
+        job = None
+    except RmsStop as exc:
+        if job is not None and not dry_run:
+            if job.tries + 1 >= MAX_TRIES:
+                skip(job, f"{MAX_TRIES} 回送れませんでした: {exc}", customer_order_no(store, job.order_ref))
+            else:
+                memos.mark(job, ERROR, now, str(exc))
+        raise
+    finally:
+        if audit:
+            write_audit(audit_path, audit)
+
+
+def run_memo_only(store, rms, memos, *, now: datetime, order: str | None, dry_run: bool, audit_path: Path) -> StoreResult:
+    """--only memo の 1 店舗分。licenseKey の期限や注文の検索はしない（5 分ごとなので軽く）。"""
+    from rakuten_rms import RmsStop
+
+    result = StoreResult(store.name, store.label)
+    try:
+        send_memos(store, rms, memos, result, now=now, order=order, dry_run=dry_run, audit_path=audit_path)
+    except RmsStop as exc:
         result.stopped = str(exc)
         print(f"stop {store.name} {exc}")
     return result
@@ -586,7 +684,7 @@ def _dry_updates(result: StoreResult, plans: list[Plan]) -> None:
 # ---- 起動 ----
 
 def parse_args(args: list[str]) -> dict:
-    opts = {"stores": list(ALL_STORES), "steps": list(STEPS), "dry_run": False, "order": None}
+    opts = {"stores": list(ALL_STORES), "steps": [STEP_MEMO, *STEPS], "dry_run": False, "order": None}
     i = 0
     while i < len(args):
         a = args[i]
@@ -600,8 +698,8 @@ def parse_args(args: list[str]) -> dict:
             if a == "--store":
                 opts["stores"] = list(ALL_STORES) if value == "all" else [get_store(value).name]
             elif a == "--only":
-                if value not in STEPS:
-                    raise SystemExit(f"--only は {' / '.join(STEPS)} のどれか: {value}")
+                if value not in (*STEPS, STEP_MEMO):
+                    raise SystemExit(f"--only は {' / '.join((*STEPS, STEP_MEMO))} のどれか: {value}")
                 opts["steps"] = [value]
             else:
                 opts["order"] = value
@@ -638,11 +736,32 @@ class Lock:
             self.held = False
 
 
+def _main_yahoo_auth(args: list[str]) -> int:
+    from yahoo_orders import YahooStop, reauthorize
+
+    try:
+        if args != ["--yahoo-auth"]:
+            raise YahooStop("--yahoo-auth はほかの引数と一緒に使えません")
+        reauthorize()
+    except (YahooStop, SystemExit) as exc:
+        print(f"認可し直せませんでした。{exc}")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("やめました。設定は変えていません。")
+        return 1
+    except OSError as exc:
+        print(f"認可し直せませんでした。yahoo_order.json に書き込めるユーザーで動かしてください（{type(exc).__name__}）。")
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     """画面に出す内容を、output/rakuten_order/logs/ にも書く。"""
     from amazon_ship_confirm import _open_log, _Tee
 
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--yahoo-auth" in args:  # 人が動かすもの。URL やコードをログに残さない
+        return _main_yahoo_auth(args)
     output_dir = ROOT / "output" / "rakuten_order"
     log = _open_log(output_dir / "logs")
     console_out, console_err = sys.stdout, sys.stderr
@@ -668,6 +787,8 @@ def _main(args: list[str], output_dir: Path) -> int:
         print(exc.code)
         return 1
     now = datetime.now().replace(microsecond=0)
+    if opts["steps"] == [STEP_MEMO]:
+        return _main_memo(opts, output_dir, now)
     try:
         from business_day import closed_reason, is_company_closed
 
@@ -684,6 +805,51 @@ def _main(args: list[str], output_dir: Path) -> int:
         return 0
     try:
         results = _run_stores(opts, output_dir, now)
+    finally:
+        lock.release()
+    _notify(results, opts["dry_run"], output_dir, now)
+    return 1 if any(r.stopped for r in results) else 0
+
+
+def _memo_queue(dry_run: bool):
+    from rms_memo_queue import MemoQueue, db_path, load_jobs
+
+    db = db_path(ROOT)
+    return MemoQueue(db, load_jobs(db), dry_run=dry_run)
+
+
+def _main_memo(opts: dict, output_dir: Path, now: datetime) -> int:
+    """--only memo。送る待ちが無ければ、RMS・基幹・Chatwork のどれにもつながずに終わる。休業日も動く。"""
+    from amazon_ship_confirm import _public_reason
+
+    try:
+        memos = _memo_queue(opts["dry_run"])
+    except Exception as exc:  # noqa: BLE001
+        print(f"注残警告の一覧を読めませんでした: {_public_reason(exc)}")
+        return 1
+    stores = [get_store(n) for n in opts["stores"] if get_store(n).kind == "rakuten"]
+    stores = [s for s in stores if memos.for_prefix(s.order_prefix)]
+    if not stores:
+        print("送る待ちはありません")
+        return 0
+    lock = Lock(output_dir / "run.lock")
+    if not lock.acquire():
+        print("ほかの回が動いているため、何もせず終わります（次の回で送ります）")
+        return 0
+    stamp = now.strftime("%Y%m%d_%H%M%S")
+    results: list[StoreResult] = []
+    try:
+        for store in stores:
+            try:
+                from rakuten_rms import Rms, load_secret
+
+                secret = load_secret(store.secret_file)
+                rms = Rms(secret["service_secret"], secret["license_key"])
+                results.append(run_memo_only(store, rms, memos, now=now, order=opts["order"], dry_run=opts["dry_run"],
+                                             audit_path=output_dir / store.name / f"audit_memo_{stamp}.csv"))
+            except (Exception, SystemExit) as exc:  # 1 店舗の異常でほかの店舗を止めない
+                results.append(StoreResult(store.name, store.label, stopped=_public_reason(exc)))
+                print(f"stop {store.name} {_public_reason(exc)}")
     finally:
         lock.release()
     _notify(results, opts["dry_run"], output_dir, now)
@@ -707,6 +873,13 @@ def _run_stores(opts: dict, output_dir: Path, now: datetime) -> list[StoreResult
         reason = "PandoraDB に接続できません: " + _public_reason(exc)
         return [StoreResult(n, get_store(n).label, stopped=reason) for n in opts["stores"]]
 
+    memos = None
+    if STEP_MEMO in opts["steps"]:
+        try:
+            memos = _memo_queue(dry_run)
+        except Exception as exc:  # noqa: BLE001  注残警告のメモが読めなくても、注文の更新は続ける
+            print(f"注残警告の一覧を読めませんでした。メモは送らずに続けます: {_public_reason(exc)}")
+
     def tt200(number: str) -> None:
         nonlocal writer
         if writer is None:
@@ -728,15 +901,18 @@ def _run_stores(opts: dict, output_dir: Path, now: datetime) -> list[StoreResult
                     rms = Rms(secret["service_secret"], secret["license_key"])
                     results.append(run_rakuten(store, rms, kikan, records, now=now, steps=opts["steps"],
                                                order=opts["order"], dry_run=dry_run, audit_path=audit,
-                                               write_tt200=None if dry_run else tt200))
+                                               write_tt200=None if dry_run else tt200, memos=memos))
                 else:
-                    from yahoo_orders import Yahoo, load_config
+                    from yahoo_orders import Yahoo, auth_warning, load_config
 
                     yconfig, ypath = load_config()
                     api = Yahoo(yconfig, ypath)
-                    steps = [s for s in opts["steps"] if s != "thanks"]
-                    results.append(run_yahoo(store, api, kikan, records, now=now, steps=steps,
-                                             order=opts["order"], dry_run=dry_run, audit_path=audit))
+                    steps = [s for s in opts["steps"] if s not in ("thanks", STEP_MEMO)]
+                    result = run_yahoo(store, api, kikan, records, now=now, steps=steps,
+                                       order=opts["order"], dry_run=dry_run, audit_path=audit)
+                    if not result.stopped:  # 止まったときは、その理由に直し方が出る
+                        result.auth_warning = auth_warning(yconfig, api.key_status, now)
+                    results.append(result)
             except (Exception, SystemExit) as exc:  # 1 店舗の異常でほかの店舗を止めない
                 results.append(StoreResult(store.name, store.label, stopped=_public_reason(exc)))
                 print(f"stop {store.name} {_public_reason(exc)}")

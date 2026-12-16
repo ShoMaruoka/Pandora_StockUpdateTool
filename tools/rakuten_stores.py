@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 
 
@@ -56,3 +58,17 @@ def customer_order_no(store: Store, order_no: str) -> str:
     if not text.startswith(store.seller_id + "-"):
         raise ValueError(f"{store.label} の注文番号ではありません: {text}")
     return text[text.index(YAHOO_CUSTOMER_MARK):]
+
+
+RAKUTEN_ORDER_PATTERN = re.compile(r"^(\d{6})-\d{8}-\d+$")
+
+
+def rakuten_store_for(order_ref: str) -> Store | None:
+    """楽天の注文番号（店舗番号-8 桁-数字）なら、その店舗。楽天 3 店舗のどれでもなければ None（No.51）。"""
+    match = RAKUTEN_ORDER_PATTERN.match(str(order_ref or "").strip())
+    if not match:
+        return None
+    for name in RAKUTEN_STORES:
+        if _STORES[name].order_prefix == match.group(1):
+            return _STORES[name]
+    return None

@@ -60,6 +60,21 @@ CREATE TABLE IF NOT EXISTS warning_event (
     memo TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_warning_event_warning ON warning_event (warning_id);
+-- 消し込みのメモを RMS のひとことメモに書く送る待ち（docs/注残警告_RMSメモ_仕様.md「保存」）。API が足し、rakuten_order_update が送る。
+-- created_at は消し込んだ warning.resolved_at と同じ値（画面で行と結び付ける）。
+CREATE TABLE IF NOT EXISTS rms_memo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_ref TEXT NOT NULL,
+    memo TEXT NOT NULL,
+    user_id INTEGER REFERENCES app_user (id),
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'error', 'canceled', 'skipped')),
+    sent_at TEXT,
+    tries INTEGER NOT NULL DEFAULT 0,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_rms_memo_status ON rms_memo (status, id);
+CREATE INDEX IF NOT EXISTS ix_rms_memo_order ON rms_memo (order_ref);
 """
 
 
@@ -102,3 +117,5 @@ def purge(conn: sqlite3.Connection, now: datetime) -> None:
     old = "SELECT id FROM warning WHERE status = 'done' AND resolved_at < ?"
     conn.execute(f"DELETE FROM warning_event WHERE warning_id IN ({old})", (cutoff,))
     conn.execute("DELETE FROM warning WHERE status = 'done' AND resolved_at < ?", (cutoff,))
+    # RMS の送る待ちも、終わったもの（送った・取り消した・送らない）は同じ期間で消す。送る待ち・エラーは消さない
+    conn.execute("DELETE FROM rms_memo WHERE status IN ('sent', 'canceled', 'skipped') AND created_at < ?", (cutoff,))

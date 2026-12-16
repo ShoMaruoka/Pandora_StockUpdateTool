@@ -130,6 +130,8 @@ RAKUTEN_ORDER_HIDDEN = (
     "rakuten_rules",
     "rakuten_source",
     "rakuten_stores",
+    "rms_memo_queue",
+    "order_warnings_store",
     "ship_notify",
     "ship_sent",
     "wholesale_stock",
@@ -149,7 +151,7 @@ TARGETS = {
     "rakuten_order_update": {"script": "rakuten_order_update.py", "hidden": RAKUTEN_ORDER_HIDDEN},
 }
 DEFAULT = "nightly_amazon"
-REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday")
+REQUIRED = ("PyInstaller", "openpyxl", "pyodbc", "jpholiday", "cryptography")
 
 
 def pyinstaller_command(name: str) -> list[str]:

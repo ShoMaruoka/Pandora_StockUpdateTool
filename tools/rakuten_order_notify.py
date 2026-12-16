@@ -3,7 +3,7 @@
 仕様: docs/楽天注文更新_仕様.md「通知」、実装計画 Task 6
 - 毎回: 更新した注文（処理ごとの件数と CSV）、エラーにした注文、送った後の変更・古い受注、止まった
   （エラー・変更・古い受注は本体が記録で一度だけに絞って渡す）
-- 1 日 1 回: 【未】にした注文（人が直す分）は DAILY_HOUR 以降の最初の回、licenseKey の期限はその日の最初の回
+- 1 日 1 回: 【未】にした注文（人が直す分）は DAILY_HOUR 以降の最初の回、licenseKey の期限と Yahoo の認可の注意はその日の最初の回
 - どれにも当たらない回は送らない
 """
 from __future__ import annotations
@@ -22,11 +22,12 @@ DAILY_HOUR = 18
 EXPIRY_WARN_DAYS = 14
 
 STEP_LABELS = {
+    "memo": "注残警告のメモ",  # No.51
     "info": "② 受注情報反映",
     "thanks": "④ サンクス【未】の振り分け",
     "ship": "① 運送便番号反映",
 }
-STEP_ORDER = ("info", "thanks", "ship")
+STEP_ORDER = ("memo", "info", "thanks", "ship")
 
 UPDATED_COLUMNS = ["処理", "注文番号", "客先注文番号", "内容"]
 ERROR_COLUMNS = ["処理", "注文番号", "客先注文番号", "理由"]
@@ -35,6 +36,7 @@ CHANGED_COLUMNS = ["注文番号", "客先注文番号", "理由", "詳細"]
 
 KEY_TODO = "todo"
 KEY_EXPIRY = "expiry"
+KEY_AUTH = "auth"
 
 
 @dataclass
@@ -48,6 +50,7 @@ class StoreResult:
     changed: list[dict] = field(default_factory=list)   # 送った後の変更・古い受注が混ざる（初めてのものだけ）
     stopped: str = ""
     expiry: datetime | None = None
+    auth_warning: str = ""                              # Yahoo の認可の期限・公開鍵認証の注意
 
 
 class DailyState:
@@ -126,6 +129,11 @@ def build_notices(result: StoreResult, *, now: datetime, state: DailyState, dry_
                                  "RMS で新しい licenseKey を発行し、認証ファイルを入れ替えてください。"))
             if not dry_run:
                 state.mark(result.name, KEY_EXPIRY, today)
+
+    if result.auth_warning and not state.done(result.name, KEY_AUTH, today):
+        notices.append(_text(f"{head} {result.auth_warning}"))
+        if not dry_run:
+            state.mark(result.name, KEY_AUTH, today)
     return notices
 
 

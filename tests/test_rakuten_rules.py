@@ -9,7 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from rakuten_rules import (  # noqa: E402
+from rakuten_rules import (
+    RMS_MEMO_MAX,
+    append_memo,  # noqa: E402
     ERROR_LIMIT,
     SUB_DONE,
     SUB_TODO,
@@ -236,6 +238,27 @@ class ErrorLimitTest(unittest.TestCase):
         self.assertEqual(ERROR_LIMIT, 20)
         self.assertFalse(too_many_errors(20))
         self.assertTrue(too_many_errors(21))
+
+
+class AppendMemoTest(unittest.TestCase):
+    """注残警告のメモを後ろに足す（No.51）。"""
+
+    def test_appends_with_full_width_space(self):
+        self.assertEqual(append_memo(" 大阪第１ 202514260　 ■", "欠品のため直送"), " 大阪第１ 202514260　 ■　欠品のため直送")
+
+    def test_empty_current(self):
+        self.assertEqual(append_memo("", " 欠品 "), "欠品")
+        self.assertEqual(append_memo(None, "欠品"), "欠品")
+
+    def test_already_appended_is_unchanged(self):
+        self.assertEqual(append_memo("■　欠品", "欠品"), "■　欠品")
+
+    def test_machine_dependent_chars_replaced(self):
+        self.assertEqual(append_memo("", "Ⅱ型に変更"), "2型に変更")
+
+    def test_limit(self):
+        self.assertEqual(len(append_memo("a" * 995, "bcde")), RMS_MEMO_MAX)
+        self.assertIsNone(append_memo("a" * 996, "bcde"))
 
 
 if __name__ == "__main__":

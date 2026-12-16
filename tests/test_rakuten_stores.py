@@ -69,5 +69,26 @@ class StoreTest(unittest.TestCase):
             customer_order_no(get_store("yahoo"), "other-10017120")
 
 
+class RakutenStoreForTest(unittest.TestCase):
+    def test_rakuten_orders(self):
+        from rakuten_stores import rakuten_store_for
+        self.assertEqual(rakuten_store_for("210619-20261204-0901123786").name, "pandora")
+        self.assertEqual(rakuten_store_for(" 431717-20261204-1 ").name, "pandoraplus")
+        self.assertEqual(rakuten_store_for("242335-20261204-0901123786").name, "lifeplaza")
+
+    def test_others(self):
+        from rakuten_stores import rakuten_store_for
+        for ref in ("249-0854022-3910237", "pandora-10032491", "999999-20261204-1", "210619-2026124-1", "", None):
+            self.assertIsNone(rakuten_store_for(ref), ref)
+
+    def test_api_prefixes_match(self):
+        """API（C#）の楽天の店舗番号が rakuten_stores と同じこと。ずれたら落ちる。"""
+        import re
+        from rakuten_stores import RAKUTEN_STORES, get_store
+        source = (Path(__file__).resolve().parents[1] / "server" / "OrderWarnings.Api" / "RmsMemo.cs").read_text(encoding="utf-8")
+        found = set(re.findall(r'"(\d{6})"', source[source.index("RakutenPrefixes"):]))
+        self.assertEqual(found, {get_store(n).order_prefix for n in RAKUTEN_STORES})
+
+
 if __name__ == "__main__":
     unittest.main()

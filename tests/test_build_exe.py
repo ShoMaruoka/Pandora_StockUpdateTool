@@ -141,7 +141,8 @@ class TargetsTest(unittest.TestCase):
         self.assertTrue(command[-1].endswith("rakuten_order_update.py"))
         hidden = {command[i + 1] for i, part in enumerate(command) if part == "--hidden-import"}
         for module in ("rakuten_rms", "rakuten_source", "yahoo_orders", "rakuten_order_notify", "business_day",
-                       "amazon_ship_confirm", "ship_sent", "notify_chatwork", "pyodbc"):
+                       "amazon_ship_confirm", "ship_sent", "notify_chatwork", "pyodbc", "rms_memo_queue",
+                       "order_warnings_store"):
             self.assertIn(module, hidden)
         for name in build_exe.RAKUTEN_ORDER_HIDDEN:
             with self.subTest(name=name):

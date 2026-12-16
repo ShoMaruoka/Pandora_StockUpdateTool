@@ -14,16 +14,20 @@ public sealed record UserDto(long Id, string Name, bool IsAdmin, bool Active);
 
 public sealed record WarningDto(
     long Id, string ImportedAt, string CsvName, string Category, string OrderNo, string OrderRef, string LineNo,
-    string Webcd, string Content, string Status, long? ResolvedById, string? ResolvedBy, string? ResolvedAt, string? Memo);
+    string Webcd, string Content, string Status, long? ResolvedById, string? ResolvedBy, string? ResolvedAt, string? Memo,
+    string? RmsStatus = null, string? RmsSentAt = null, string? RmsReason = null);
 
 public sealed record WarningList(
     IReadOnlyList<WarningDto> Items, bool Truncated, int OpenTotal, IReadOnlyDictionary<string, int> OpenByCategory);
 
 public sealed record AlreadyDone(long Id, string? By, string? At);
 
-public sealed record ResolveResult(IReadOnlyList<long> Resolved, IReadOnlyList<AlreadyDone> AlreadyDone, IReadOnlyList<long> NotFound);
+/// <summary>RmsQueued は RMS のひとことメモに送る待ちにした受注の数（No.51）。</summary>
+public sealed record ResolveResult(IReadOnlyList<long> Resolved, IReadOnlyList<AlreadyDone> AlreadyDone, IReadOnlyList<long> NotFound, int RmsQueued = 0);
 
-public sealed record ReopenResult(IReadOnlyList<long> Reopened, IReadOnlyList<long> AlreadyOpen, IReadOnlyList<long> NotFound);
+/// <summary>RmsKept は、戻したがもう RMS にメモを書いてある注文番号（RMS の画面で直す。No.51）。</summary>
+public sealed record ReopenResult(IReadOnlyList<long> Reopened, IReadOnlyList<long> AlreadyOpen, IReadOnlyList<long> NotFound,
+    IReadOnlyList<string>? RmsKept = null);
 
 public sealed record EventDto(string Action, string? User, string At, string? Memo);
 
@@ -299,15 +303,20 @@ public sealed class WarningStore
 
         using var conn = Open();
         var sql = "SELECT w.id, w.imported_at, w.csv_name, w.category, w.order_no, w.order_ref, w.line_no, w.webcd, w.content, "
-            + "w.status, w.resolved_by, u.name, w.resolved_at, w.memo "
-            + "FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by"
+            + "w.status, w.resolved_by, u.name, w.resolved_at, w.memo, m.status, m.sent_at, m.reason "
+            + "FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by "
+            // RMS の送る待ちは、消し込んだときに同じ時刻で足している（No.51）
+            + "LEFT JOIN rms_memo m ON m.id = (SELECT x.id FROM rms_memo x WHERE w.status = 'done' AND x.order_ref = w.order_ref "
+            + "AND x.created_at = w.resolved_at ORDER BY x.id DESC LIMIT 1)"
             + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
             + $" ORDER BY w.imported_at DESC, w.id DESC LIMIT {MaxRows + 1}";
         var items = Query(conn, null, sql, r => new WarningDto(
             r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6),
             r.GetString(7), r.GetString(8), r.GetString(9),
             r.IsDBNull(10) ? null : r.GetInt64(10), r.IsDBNull(11) ? null : r.GetString(11),
-            r.IsDBNull(12) ? null : r.GetString(12), r.IsDBNull(13) ? null : r.GetString(13)), args.ToArray());
+            r.IsDBNull(12) ? null : r.GetString(12), r.IsDBNull(13) ? null : r.GetString(13),
+            r.IsDBNull(14) ? null : r.GetString(14), r.IsDBNull(15) ? null : r.GetString(15),
+            r.IsDBNull(16) ? null : r.GetString(16)), args.ToArray());
         var truncated = items.Count > MaxRows;
         if (truncated)
         {
@@ -342,6 +351,7 @@ public sealed class WarningStore
         var resolved = new List<long>();
         var already = new List<AlreadyDone>();
         var notFound = new List<long>();
+        var rmsOrders = new List<string>();
         foreach (var id in list)
         {
             var changed = Execute(conn, tx,
@@ -351,6 +361,11 @@ public sealed class WarningStore
             {
                 AddEvent(conn, tx, id, ActionResolve, userId, at, note);
                 resolved.Add(id);
+                var orderRef = Query(conn, tx, "SELECT order_ref FROM warning WHERE id = $id", r => r.GetString(0), ("$id", id))[0].Trim();
+                if (note is not null && RmsMemo.IsRakutenOrder(orderRef) && !rmsOrders.Contains(orderRef))
+                {
+                    rmsOrders.Add(orderRef);
+                }
                 continue;
             }
             var row = Query(conn, tx,
@@ -365,8 +380,15 @@ public sealed class WarningStore
                 already.Add(row[0]); // 先に済みにした人の記録を残す
             }
         }
+        // メモを書いた楽天の受注は、受注ごとに 1 件 RMS に送る待ちにする（No.51。送るのは rakuten_order_update.exe）
+        foreach (var orderRef in rmsOrders)
+        {
+            Execute(conn, tx,
+                "INSERT INTO rms_memo (order_ref, memo, user_id, created_at, status) VALUES ($ref, $memo, $user, $at, $status)",
+                ("$ref", orderRef), ("$memo", note), ("$user", userId), ("$at", at), ("$status", RmsMemo.Pending));
+        }
         tx.Commit();
-        return new ResolveResult(resolved, already, notFound);
+        return new ResolveResult(resolved, already, notFound, rmsOrders.Count);
     }
 
     public ReopenResult Reopen(IReadOnlyList<long>? ids, long userId)
@@ -379,8 +401,11 @@ public sealed class WarningStore
         var reopened = new List<long>();
         var alreadyOpen = new List<long>();
         var notFound = new List<long>();
+        var rmsKept = new List<string>();
         foreach (var id in list)
         {
+            var before = Query(conn, tx, "SELECT order_ref, resolved_at FROM warning WHERE id = $id AND status = 'done'",
+                r => (Ref: r.GetString(0).Trim(), At: r.IsDBNull(1) ? null : r.GetString(1)), ("$id", id));
             var changed = Execute(conn, tx,
                 "UPDATE warning SET status = 'open', resolved_by = NULL, resolved_at = NULL, memo = NULL WHERE id = $id AND status = 'done'",
                 ("$id", id));
@@ -388,6 +413,20 @@ public sealed class WarningStore
             {
                 AddEvent(conn, tx, id, ActionReopen, userId, at, null);
                 reopened.Add(id);
+                if (before.Count == 1 && before[0].At is not null && before[0].Ref.Length > 0)
+                {
+                    // まだ送っていなければ送らない。送った後なら RMS のメモは残る（画面で知らせる）
+                    Execute(conn, tx,
+                        "UPDATE rms_memo SET status = $canceled WHERE order_ref = $ref AND created_at = $at AND status IN ($pending, $error)",
+                        ("$canceled", RmsMemo.Canceled), ("$ref", before[0].Ref), ("$at", before[0].At),
+                        ("$pending", RmsMemo.Pending), ("$error", RmsMemo.Error));
+                    var sent = Scalar(conn, tx, "SELECT COUNT(*) FROM rms_memo WHERE order_ref = $ref AND created_at = $at AND status = $sent",
+                        ("$ref", before[0].Ref), ("$at", before[0].At), ("$sent", RmsMemo.Sent));
+                    if (sent > 0 && !rmsKept.Contains(before[0].Ref))
+                    {
+                        rmsKept.Add(before[0].Ref);
+                    }
+                }
             }
             else if (Scalar(conn, tx, "SELECT COUNT(*) FROM warning WHERE id = $id", ("$id", id)) > 0)
             {
@@ -399,7 +438,7 @@ public sealed class WarningStore
             }
         }
         tx.Commit();
-        return new ReopenResult(reopened, alreadyOpen, notFound);
+        return new ReopenResult(reopened, alreadyOpen, notFound, rmsKept);
     }
 
     public IReadOnlyList<EventDto> Events(long warningId)
