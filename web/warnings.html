@@ -40,7 +40,7 @@ input,select{font:inherit;border:1px solid #b9cdd5;border-radius:7px;padding:7px
 table{border-collapse:collapse;width:100%;font-size:13px}
 th{text-align:left;background:#254b60;color:white;padding:10px 8px;white-space:nowrap;position:sticky;top:0}
 td{padding:9px 8px;border-bottom:1px solid #e6ecef;vertical-align:top}tbody tr:nth-child(even){background:#f7fafb}
-td.nowrap{white-space:nowrap}td.content{min-width:260px;max-width:460px}td.memo{max-width:220px}
+td.nowrap{white-space:nowrap}td.content{min-width:260px;max-width:460px}td.memo{min-width:140px;max-width:220px;overflow-wrap:anywhere}
 tr.done{color:#6b7a82}tr.done td.content{text-decoration:none}
 tr.selected{background:#e8f6f3!important}
 tr.history td{background:#f8fafb;font-size:12px}
@@ -64,7 +64,7 @@ dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-item
 <a href="warnings.html" aria-current="page">注残の警告</a>
 <a href="index.html#history">販売実績・履歴</a>
 <a href="index.html#data">データ・設定</a>
-<div class="foot">消し込みはこの画面の記録だけです。販売管理の受注は販売管理で直してください。</div>
+<div class="foot">消し込んでも販売管理の受注は変わりません。販売管理で直してください。</div>
 </nav>
 <main>
 <header class="topbar">
@@ -340,7 +340,7 @@ function renderRows() {
       const extra = document.createElement("tr");
       extra.className = "history";
       const cell = document.createElement("td");
-      cell.colSpan = 13;
+      cell.colSpan = 14;
       cell.textContent = "読み込んでいます…";
       extra.append(cell);
       body.append(extra);
