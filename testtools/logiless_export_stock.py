@@ -14,6 +14,7 @@ TOKEN_URL = "https://app2.logiless.com/oauth2/token"
 STORE_PATH = Path.home() / ".ec_inventory" / "logiless_oauth.json"
 OUT_DIR = Path(__file__).resolve().parents[1] / "output" / "logiless"
 PAGE_LIMIT = 100
+REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60  # tools/logiless_api.py と同じ
 
 
 def load_store() -> dict:
@@ -52,6 +53,8 @@ def refresh_access_token(store: dict) -> dict:
     store["refresh_token"] = token.get("refresh_token") or store["refresh_token"]
     store["token_type"] = token.get("token_type") or store.get("token_type") or ""
     store["expires_at"] = int(time.time()) + expires_in
+    if token.get("refresh_token"):
+        store["refresh_expires_at"] = int(time.time()) + REFRESH_TOKEN_SECONDS
     if not store["access_token"]:
         raise SystemExit("更新後のアクセストークンがありません。")
     save_store(store)

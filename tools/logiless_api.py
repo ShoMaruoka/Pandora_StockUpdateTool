@@ -21,9 +21,12 @@ API_BASE = "https://app2.logiless.com/api/v1/merchant"
 STORE_PATH = config_path("logiless_oauth.json")
 LOCK_PATH = STORE_PATH.with_name("logiless_oauth.lock")
 LOCK_TIMEOUT_SECONDS = 120
-# ロジレスはアクセストークンもリフレッシュトークンも30日で切れる。
-# 401 を待つとリフレッシュトークンも切れているので、残りがこの秒数以下なら先に更新する。
-REFRESH_BEFORE_SECONDS = 7 * 24 * 60 * 60
+# アクセストークンは 1 時間（2026-12-21 13:00 より前に発行された分は 30 日）、リフレッシュトークンは 30 日で切れる。
+# どちらかの残りが次の秒数以下なら、API を呼ぶ前に更新する。リフレッシュトークンの方を見ないと、両方が同時に
+# 切れる 30 日のアクセストークンで、更新の機会を逃して認可のやり直しになる。
+REFRESH_BEFORE_SECONDS = 5 * 60
+REFRESH_TOKEN_BEFORE_SECONDS = 7 * 24 * 60 * 60
+REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60  # 応答に期限が無いので、発行からの日数で数える
 
 
 def redact(message: str, store: dict) -> str:
@@ -35,10 +38,30 @@ def redact(message: str, store: dict) -> str:
     return hidden
 
 
+def refresh_deadline(store: dict) -> int:
+    """リフレッシュトークンの期限。不明なら 0。
+
+    前の版が書いた認可ファイルには refresh_expires_at が無い。そのときは 2 つのトークンの期限が同じ（30 日）とみなす。
+    """
+    return int(store.get("refresh_expires_at") or store.get("expires_at") or 0)
+
+
 def needs_refresh(store: dict, now: float) -> bool:
-    """期限が近い、切れている、または不明なら True。"""
+    """どちらかのトークンの期限が近い、切れている、または不明なら True。"""
     expires_at = int(store.get("expires_at") or 0)
-    return expires_at - now <= REFRESH_BEFORE_SECONDS
+    return expires_at - now <= REFRESH_BEFORE_SECONDS or refresh_deadline(store) - now <= REFRESH_TOKEN_BEFORE_SECONDS
+
+
+def apply_token(store: dict, token: dict, now: float) -> None:
+    """トークン更新の応答を store に入れる。リフレッシュトークンが入れ替わらなければ、その期限は延ばさない。"""
+    deadline = refresh_deadline(store)
+    store["access_token"] = token.get("access_token") or ""
+    if token.get("refresh_token"):
+        store["refresh_token"] = token["refresh_token"]
+        deadline = int(now) + REFRESH_TOKEN_SECONDS
+    store["token_type"] = token.get("token_type") or store.get("token_type") or ""
+    store["expires_at"] = int(now) + int(token.get("expires_in") or 0)
+    store["refresh_expires_at"] = deadline
 
 
 def refresh_if_needed(store: dict, refresh, now: float | None = None) -> None:
@@ -126,11 +149,7 @@ def _refresh_now(store: dict) -> None:
     except HTTPError as exc:
         detail = redact(exc.read().decode("utf-8", errors="replace"), store)
         raise SystemExit(f"トークンの更新に失敗しました ({exc.code}): {detail}") from exc
-    store["access_token"] = token.get("access_token") or ""
-    if token.get("refresh_token"):
-        store["refresh_token"] = token["refresh_token"]
-    store["token_type"] = token.get("token_type") or store.get("token_type") or ""
-    store["expires_at"] = int(time.time()) + int(token.get("expires_in") or 0)
+    apply_token(store, token, time.time())
     if not store["access_token"]:
         raise SystemExit("更新後のアクセストークンがありません。")
     save_store_atomic(STORE_PATH, store)

@@ -15,6 +15,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from logiless_api import (  # noqa: E402
     REFRESH_BEFORE_SECONDS,
+    REFRESH_TOKEN_BEFORE_SECONDS,
+    REFRESH_TOKEN_SECONDS,
+    apply_token,
     file_lock,
     get_with_retry,
     refresh_with_lock,
@@ -25,6 +28,12 @@ from logiless_api import (  # noqa: E402
 )
 
 NOW = 1_800_000_000
+HOUR = 60 * 60
+DAY = 24 * HOUR
+
+
+def tokens(access_left: int, refresh_left: int = 20 * DAY) -> dict:
+    return {"expires_at": NOW + access_left, "refresh_expires_at": NOW + refresh_left}
 
 
 def http_error(code: int, body: bytes = b"") -> HTTPError:
@@ -40,13 +49,44 @@ class LogilessApiTest(unittest.TestCase):
         self.assertNotIn("client-secret", hidden)
 
     def test_needs_refresh_boundary(self) -> None:
-        self.assertTrue(needs_refresh({"expires_at": NOW + REFRESH_BEFORE_SECONDS}, NOW))
-        self.assertFalse(needs_refresh({"expires_at": NOW + REFRESH_BEFORE_SECONDS + 1}, NOW))
+        self.assertTrue(needs_refresh(tokens(REFRESH_BEFORE_SECONDS), NOW))
+        self.assertFalse(needs_refresh(tokens(REFRESH_BEFORE_SECONDS + 1), NOW))
+
+    def test_one_hour_token_is_reused_by_next_15_minute_run(self) -> None:
+        # アクセストークンは 1 時間（2026-12-21 から）。15 分ごとの回が毎回更新しないこと
+        self.assertFalse(needs_refresh(tokens(HOUR), NOW))
+        self.assertFalse(needs_refresh(tokens(HOUR), NOW + 45 * 60))
+        self.assertTrue(needs_refresh(tokens(HOUR), NOW + 60 * 60))
+
+    def test_refreshes_when_refresh_token_is_near_expiry(self) -> None:
+        self.assertTrue(needs_refresh(tokens(HOUR, REFRESH_TOKEN_BEFORE_SECONDS), NOW))
+        self.assertFalse(needs_refresh(tokens(HOUR, REFRESH_TOKEN_BEFORE_SECONDS + 1), NOW))
+
+    def test_old_30_day_token_is_refreshed_7_days_before(self) -> None:
+        # リフレッシュトークンの期限が無い前の版の認可ファイル。両方が同時に切れるので、直前まで待たない
+        self.assertTrue(needs_refresh({"expires_at": NOW + 7 * DAY}, NOW))
+        self.assertFalse(needs_refresh({"expires_at": NOW + 8 * DAY}, NOW))
+
+    def test_unknown_expiry_is_refreshed(self) -> None:
+        self.assertTrue(needs_refresh({}, NOW))
+
+    def test_apply_token_records_both_deadlines(self) -> None:
+        store = {"access_token": "a1", "refresh_token": "r1", "refresh_expires_at": 1}
+        apply_token(store, {"access_token": "a2", "refresh_token": "r2", "expires_in": 3600}, NOW)
+        self.assertEqual((store["access_token"], store["refresh_token"]), ("a2", "r2"))
+        self.assertEqual(store["expires_at"], NOW + HOUR)
+        self.assertEqual(store["refresh_expires_at"], NOW + REFRESH_TOKEN_SECONDS)
+
+    def test_apply_token_keeps_deadline_when_refresh_token_is_not_replaced(self) -> None:
+        store = {"refresh_token": "r1", "expires_at": NOW + DAY}
+        apply_token(store, {"access_token": "a2", "expires_in": 3600}, NOW)
+        self.assertEqual(store["refresh_token"], "r1")
+        self.assertEqual(store["refresh_expires_at"], NOW + DAY)  # 前の版のファイルから引き継ぐ
 
     def test_refresh_if_needed_calls_refresh_only_when_near(self) -> None:
         calls: list[str] = []
-        refresh_if_needed({"expires_at": NOW + REFRESH_BEFORE_SECONDS + 1}, lambda s: calls.append("far"), NOW)
-        refresh_if_needed({"expires_at": NOW + REFRESH_BEFORE_SECONDS}, lambda s: calls.append("near"), NOW)
+        refresh_if_needed(tokens(REFRESH_BEFORE_SECONDS + 1), lambda s: calls.append("far"), NOW)
+        refresh_if_needed(tokens(REFRESH_BEFORE_SECONDS), lambda s: calls.append("near"), NOW)
         self.assertEqual(calls, ["near"])
 
     def test_unauthorized_refreshes_once_and_retries(self) -> None:

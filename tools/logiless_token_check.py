@@ -3,8 +3,9 @@
     py -3 tools/logiless_token_check.py              見て、危なければ知らせる
     py -3 tools/logiless_token_check.py --dry-run    見るだけ（知らせない）
 
-ロジレスはアクセストークンもリフレッシュトークンも 30 日で切れる。夜間在庫更新と注残取込（15 分ごと）は、
-残りが 7 日以下になると自動で更新する（logiless_api.REFRESH_BEFORE_SECONDS）。ふつうは期限まで行かないので、
+見るのはリフレッシュトークンの期限（30 日）。アクセストークンは 1 時間で切れるが（2026-12-21 から）、リフレッシュトークンが
+生きていれば更新できるので見ない。夜間在庫更新と注残取込（15 分ごと）がアクセストークンを更新するたびに、リフレッシュトークンも
+入れ替わって期限が 30 日後に延びる。更新が無くても残り 7 日で必ず更新する（logiless_api.REFRESH_TOKEN_BEFORE_SECONDS）ので、
 残りが 5 日以下なら「自動更新が 2 日以上できていない」（更新の失敗が続いている・タスクが止まっている）として知らせる。
 切れると認可のやり直しになる（夜間在庫更新_サーバー導入手順.md の手順 5）。
 
@@ -25,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from logiless_api import refresh_deadline  # noqa: E402
 from secrets_dir import app_root, config_path  # noqa: E402
 
 DAY = 24 * 60 * 60
@@ -60,7 +62,7 @@ def check(store: dict | None, now: float, error: str = "") -> Result:
         message = f"{TITLE}を確かめられません。{error}"
         return Result("broken", message, message + " 夜間在庫更新と注残取込も止まっている可能性があります。")
     try:
-        expires_at = int(store.get("expires_at") or 0)
+        expires_at = refresh_deadline(store)
     except (TypeError, ValueError):
         expires_at = 0
     if expires_at <= 0:
@@ -76,7 +78,7 @@ def check(store: dict | None, now: float, error: str = "") -> Result:
         message = f"{TITLE}の期限が近づいています。残り {remain}（期限 {deadline}）。"
         notice = (
             message
-            + " ふだんは残り 7 日で夜間在庫更新・注残取込が自動更新するので、2 日以上できていません。"
+            + " ふだんは夜間在庫更新・注残取込が残り 7 日までに自動更新するので、2 日以上できていません。"
             + "両方のタスクが動いているか、ログに「トークンの更新に失敗しました」が出ていないかを見てください。"
             + "期限が切れると" + REAUTHORIZE
         )

@@ -29,6 +29,19 @@ class CheckTest(unittest.TestCase):
         self.assertIsNone(result.notice)
         self.assertIn("残り 20 日", result.log)
 
+    def test_one_hour_access_token_is_ok_while_refresh_token_is_valid(self) -> None:
+        # アクセストークンは 1 時間で切れる（2026-12-21 から）。切れていても更新できるので知らせない
+        for access in (NOW + 900, NOW - DAY):
+            result = check({**store(access), "refresh_expires_at": NOW + 29 * DAY}, NOW)
+            self.assertEqual(result.level, "ok")
+            self.assertIn("残り 29 日", result.log)
+
+    def test_warns_by_refresh_token_deadline(self) -> None:
+        data = {**store(NOW - DAY), "refresh_expires_at": NOW + 2 * DAY}
+        self.assertEqual(check(data, NOW).level, "warn")
+        data["refresh_expires_at"] = NOW - 1
+        self.assertEqual(check(data, NOW).level, "expired")
+
     def test_warn_threshold_is_after_auto_refresh_window(self) -> None:
         # ツールは残り 7 日で自動更新する。それより手前で知らせると毎月かならず鳴る
         self.assertLess(WARN_BEFORE_SECONDS, 7 * DAY)

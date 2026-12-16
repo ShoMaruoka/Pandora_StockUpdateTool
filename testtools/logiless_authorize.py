@@ -20,6 +20,7 @@ REDIRECT_URI = "http://127.0.0.1:8765/callback"
 LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 8765
 WAIT_SECONDS = 600
+REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60  # tools/logiless_api.py と同じ
 STORE_PATH = Path.home() / ".ec_inventory" / "logiless_oauth.json"
 
 
@@ -165,6 +166,7 @@ def main() -> None:
         "refresh_token": token.get("refresh_token") or "",
         "token_type": token.get("token_type") or "",
         "expires_at": int(time.time()) + expires_in,
+        "refresh_expires_at": int(time.time()) + REFRESH_TOKEN_SECONDS,
     }
     if not saved["access_token"] or not saved["refresh_token"]:
         raise SystemExit("レスポンスにトークンがありません。")
