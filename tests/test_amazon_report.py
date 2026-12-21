@@ -17,6 +17,7 @@ from amazon_report import (  # noqa: E402
     next_counts,
     parse_report,
     save_counts,
+    ship_groups,
 )
 
 
@@ -43,11 +44,25 @@ class ParseReportTest(unittest.TestCase):
     def test_reads_japanese_headers_in_cp932(self) -> None:
         text = "商品名\t出品者SKU\t数量\tフルフィルメント・チャネル\nA\t307679\t3\tDEFAULT\n"
         rows = parse_report(decode_report(text.encode("cp932")))
-        self.assertEqual(rows, [{"sku": "307679", "quantity": "3", "channel": "DEFAULT", "status": "", "name": "A"}])
+        self.assertEqual(rows, [{"sku": "307679", "quantity": "3", "channel": "DEFAULT", "status": "", "name": "A", "shipping_group": ""}])
 
     def test_reads_english_headers(self) -> None:
         rows = parse_report("seller-sku\tquantity\tfulfillment-channel\n263860\t\tAMAZON_JP\n")
-        self.assertEqual(rows, [{"sku": "263860", "quantity": "", "channel": "AMAZON_JP", "status": "", "name": ""}])
+        self.assertEqual(rows, [{"sku": "263860", "quantity": "", "channel": "AMAZON_JP", "status": "", "name": "", "shipping_group": ""}])
+
+    def test_reads_shipping_group(self) -> None:
+        text = "seller-sku\tquantity\tfulfillment-channel\tmerchant-shipping-group\n201430\t3\tDEFAULT\tメーカー直送（宅配便）\n"
+        rows = parse_report(text)
+        self.assertEqual(rows[0]["shipping_group"], "メーカー直送（宅配便）")
+
+    def test_ship_groups_prefers_default_row(self) -> None:
+        rows = [
+            {"sku": "A", "channel": "AMAZON_JP", "shipping_group": ""},
+            {"sku": "A", "channel": "DEFAULT", "shipping_group": "倉庫（メール便）"},
+            {"sku": "B", "channel": "DEFAULT", "shipping_group": ""},
+            {"sku": "", "channel": "DEFAULT", "shipping_group": "x"},
+        ]
+        self.assertEqual(ship_groups(rows), {"A": "倉庫（メール便）", "B": ""})
 
     def test_missing_sku_column_stops(self) -> None:
         with self.assertRaises(SystemExit):

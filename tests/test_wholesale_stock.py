@@ -7,8 +7,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FIX）"))
 
-from adjusted_stock import adjusted_stock  # noqa: E402
+from adjusted_stock import warehouse_stock  # noqa: E402
+from ship_kind import MAIL, PARCEL  # noqa: E402
 from wholesale_stock import (  # noqa: E402
     WHOLESALE_SQL,
     load_config,
@@ -31,10 +33,11 @@ class WholesaleStockTest(unittest.TestCase):
         for word in ("INSERT", "UPDATE", "DELETE", "MERGE", "ALTER", "DROP", "EXEC"):
             self.assertNotIn(word, statement)
 
-    def test_rows_feed_adjusted_stock(self) -> None:
+    def test_rows_feed_warehouse_stock(self) -> None:
         rows = [("307679", 2, 1, 1, 1, 0, 50)]
         stock = rows_to_stock(rows)
-        self.assertEqual(adjusted_stock(stock["307679"]), 3)
+        self.assertEqual(warehouse_stock(stock["307679"], PARCEL), 5)
+        self.assertEqual(warehouse_stock(stock["307679"], MAIL), 4)
         self.assertEqual(stock["307679"][180], 50)
 
     def test_redact_removes_password_and_connection_text(self) -> None:

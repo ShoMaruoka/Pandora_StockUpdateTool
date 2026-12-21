@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "全モール在庫更新ツール（EC_Inventory_
 
 from engine import build_master, calc, parse_sku  # noqa: E402
 from mercari_gate import MAX_STOCK, decide, planned_quantity  # noqa: E402
+from ship_kind import DIRECT, MAIL, PARCEL  # noqa: E402
 
 
 def variant(sku: str, stock: int, name: str = "商品") -> dict:
@@ -98,6 +99,42 @@ class DecideTest(unittest.TestCase):
         result = decide([variant("307679", 9999)], big, {})
         self.assertEqual(result.unchanged, ["307679"])
         self.assertEqual(result.updates, [])
+
+
+
+class ShipKindDecideTest(unittest.TestCase):
+    """No.48: 配送区分で在庫を選び、メーカー直送は送らない。"""
+
+    PARCEL = build_master({"307679": 14, "263860": 20}, {})
+    MAIL_MASTER = build_master({"307679": 5, "263860": 1}, {})
+
+    def run_gate(self, variants, kinds, quotes=None, mail_quotes=None):
+        return decide(variants, self.PARCEL, quotes, kinds=kinds, mail_master=self.MAIL_MASTER, mail_quotes=mail_quotes)
+
+    def test_mail_and_parcel(self) -> None:
+        result = self.run_gate([variant("307679", 3), variant("263860", 3)], {"307679": MAIL, "263860": PARCEL})
+        self.assertEqual({row["sku"]: row["quantity"] for row in result.updates}, {"307679": 5, "263860": 20})
+
+    def test_missing_kind_is_parcel(self) -> None:
+        result = self.run_gate([variant("307679", 3)], {})
+        self.assertEqual(result.updates, [{"sku": "307679", "quantity": 14}])
+
+    def test_direct_is_not_sent_and_not_held(self) -> None:
+        result = self.run_gate([variant("307679", 50), variant("263860", 3)], {"307679": DIRECT})
+        self.assertEqual(result.direct, ["307679"])
+        self.assertEqual(result.held, [])
+        self.assertEqual(result.skipped, 0)
+        self.assertEqual(result.reason, "")
+        self.assertEqual([row["sku"] for row in result.updates], ["263860"])
+
+    def test_quote_uses_its_kind(self) -> None:
+        result = self.run_gate(
+            [variant("2003739", 1)],
+            {"2003739": MAIL},
+            quotes={"2003739": {"quantity": 8, "webcd": "307679"}},
+            mail_quotes={"2003739": {"quantity": 3, "webcd": "307679"}},
+        )
+        self.assertEqual(result.updates, [{"sku": "2003739", "quantity": 3}])
 
 
 if __name__ == "__main__":

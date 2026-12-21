@@ -21,6 +21,8 @@ COLUMNS = {
     "channel": ("fulfillment-channel", "フルフィルメント・チャネル", "フルフィルメント・チャンネル", "フルフィルメントチャネル"),
     "status": ("status", "ステータス"),
     "name": ("item-name", "商品名"),
+    # 配送パターン（No.48）。cart_fetch.py と同じ列。列が無いレポートでは空。
+    "shipping_group": ("merchant-shipping-group",),
 }
 
 
@@ -61,9 +63,20 @@ def parse_report(text: str) -> list[dict]:
                 "channel": cell("channel"),
                 "status": cell("status"),
                 "name": cell("name"),
+                "shipping_group": cell("shipping_group"),
             }
         )
     return rows
+
+
+def ship_groups(rows: list[dict]) -> dict[str, str]:
+    """レポートの行から、出品者SKU → 配送パターン名。同じ SKU が複数行あれば、出品者出荷（DEFAULT）の行を優先する。"""
+    found: dict[str, str] = {}
+    for row in sorted(rows, key=lambda row: row.get("channel") != "DEFAULT"):
+        sku = str(row.get("sku") or "")
+        if sku and sku not in found:
+            found[sku] = str(row.get("shipping_group") or "")
+    return found
 
 
 def fetch_report(store: dict) -> dict:

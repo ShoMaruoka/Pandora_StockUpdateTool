@@ -45,7 +45,7 @@ def sources():
         sent.append(list(updates))
 
     return {
-        "fetch_wholesale": lambda: {"307679": {120: 5, 180: 100}},
+        "fetch_wholesale": lambda: {"307679": {120: 3, 180: 100}},
         "fetch_free": lambda: {"307679": 1},
         "fetch_listings": listings,
         "send": send,
@@ -98,6 +98,7 @@ class NightlyAmazonTest(unittest.TestCase):
                     "更新前数量": "1",
                     "更新後数量": "4",
                     "送るかどうか": "送る",
+                    "配送パターン": "",
                 },
             )
             self.assertEqual(rows["2003739"]["送るかどうか"], "送らない")
@@ -107,13 +108,13 @@ class NightlyAmazonTest(unittest.TestCase):
             adjusted = next(Path(folder).glob("adjusted_stock_*.csv"))
             with adjusted.open(encoding="utf-8-sig", newline="") as handle:
                 stock = list(csv.DictReader(handle))
-            self.assertEqual(stock, [{"WebCD": "307679", "調整在庫": "3"}])
+            self.assertEqual(stock, [{"WebCD": "307679", "宅配便用": "3", "メール便用": "3"}])
 
     def test_quote_minimum_is_written_and_not_sent_in_dry_run(self) -> None:
         src = sources()
         src["fetch_wholesale"] = lambda: {
-            "307679": {120: 5, 180: 100},
-            "499119": {120: 4},
+            "307679": {120: 3, 180: 100},
+            "499119": {120: 2},
             "524640": {120: 1},
         }
         src["fetch_free"] = lambda: {"307679": 1, "499119": 1}
@@ -176,7 +177,7 @@ class NightlyAmazonTest(unittest.TestCase):
 
     def test_dry_run_marks_only_the_severe_sku(self) -> None:
         src = sources()
-        src["fetch_wholesale"] = lambda: {"307679": {120: 5}, "263860": {120: 4}}
+        src["fetch_wholesale"] = lambda: {"307679": {120: 3}, "263860": {120: 2}}
         src["fetch_free"] = lambda: {}
         src["fetch_listings"] = lambda: {
             "complete": True,
@@ -198,7 +199,7 @@ class NightlyAmazonTest(unittest.TestCase):
     def union_run(self, folder, *, report, api_rows, verify=None, previous=None, dry_run=True, sku=None, notify=None):
         """レポートあり（和集合）の実行。counts は folder 内の記録ファイルを使う。"""
         src = sources()
-        src["fetch_wholesale"] = lambda: {"307679": {120: 5}, "263860": {120: 4}}
+        src["fetch_wholesale"] = lambda: {"307679": {120: 3}, "263860": {120: 2}}
         src["fetch_free"] = lambda: {}
         counts_path = Path(folder) / "amazon_counts.json"
         if previous is not None:
@@ -375,7 +376,7 @@ class NightlyAmazonTest(unittest.TestCase):
             Path(folder),
             dry_run=dry_run,
             sku=None if dry_run else "307679",
-            fetch_wholesale=lambda: {"307679": {120: 0}, "263860": {120: 4}},
+            fetch_wholesale=lambda: {"307679": {120: 0}, "263860": {120: 2}},
             fetch_free=lambda: {},
             fetch_listings=lambda: {
                 "complete": True,
@@ -515,9 +516,9 @@ class NightlyAmazonTest(unittest.TestCase):
             Path(folder),
             dry_run=False,
             fetch_wholesale=lambda: {
-                "307679": {120: 5},
-                "263860": {120: 4},
-                "111111": {120: 8},
+                "307679": {120: 3},
+                "263860": {120: 2},
+                "111111": {120: 4},
                 "222222": {120: 0},
             },
             fetch_free=lambda: {},
@@ -813,6 +814,116 @@ class NightlyAmazonTest(unittest.TestCase):
         source = (ROOT / "tools" / "nightly_amazon.py").read_text(encoding="utf-8").lower()
         for name in ("rakuten", "yahoo", "mercari", "itemrobot", "ir-selection"):
             self.assertNotIn(name, source)
+
+
+
+class ShipPatternRunTest(unittest.TestCase):
+    """No.48: 配送パターンで在庫を選び、メーカー直送は送らない。"""
+
+    NOW = datetime(2026, 12, 21, 11, 0)
+
+    def go(self, folder, *, report, api_rows, groups=None, dry_run=False):
+        sent = []
+        table = Path(folder) / "amazon_ship_groups.json"
+        code = run(
+            Path(folder),
+            dry_run=dry_run,
+            now=self.NOW,
+            fetch_wholesale=lambda: {
+                "307679": {120: 1, 400: 1, 405: 4, 150: 4},
+                "263860": {120: 2, 405: 8},
+                "350980": {120: 3},
+            },
+            fetch_free=lambda: {},
+            fetch_listings=lambda: {"complete": True, "declared": len(api_rows), "listings": api_rows},
+            fetch_report=lambda: report,
+            counts_path=Path(folder) / "amazon_counts.json",
+            verify_listing=lambda seller_sku: None,
+            send=lambda updates: sent.append(list(updates)),
+            ship_table_path=table,
+            fetch_ship_group=lambda seller_sku: (groups or {}).get(seller_sku),
+        )
+        return code, sent, table
+
+    @staticmethod
+    def report(rows, state="DONE"):
+        return {
+            "state": state,
+            "rows": [
+                {"sku": sku, "quantity": qty, "channel": "DEFAULT", "shipping_group": group}
+                for sku, qty, group in rows
+            ],
+        }
+
+    API = [{"sku": "307679", "default_quantity": 50}, {"sku": "263860", "default_quantity": 1}]
+
+    def test_report_patterns_pick_stock_and_skip_direct(self) -> None:
+        report = self.report([("307679", "50", "メーカー直送（宅配便）"), ("263860", "1", "倉庫（メール便）")])
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
+            code, sent, table = self.go(folder, report=report, api_rows=self.API)
+            rows = {row["出品者SKU"]: row for row in read_audit(Path(folder))}
+            saved = table.exists()
+        self.assertEqual(code, 0)
+        # 263860 はメール便なので 大阪第２ の 8 は入れない
+        self.assertEqual(sent, [[{"sku": "263860", "quantity": 2, "channel": "DEFAULT"}]])
+        # 307679 は前回 50 → 0 相当でも、メーカー直送なので急減にしない
+        self.assertEqual(rows["307679"]["送るかどうか"], "送らない（メーカー直送）")
+        self.assertEqual(rows["307679"]["更新後数量"], "")
+        self.assertEqual(rows["307679"]["配送パターン"], "メーカー直送（宅配便）")
+        self.assertEqual(rows["263860"]["配送パターン"], "倉庫（メール便）")
+        self.assertIn("direct 1", out.getvalue())
+        self.assertNotIn("急減", out.getvalue())
+        self.assertTrue(saved)
+
+    def test_parcel_uses_five_warehouses(self) -> None:
+        report = self.report([("307679", "1", "上町出荷（メール便）"), ("263860", "1", "")])
+        api_rows = [{"sku": "307679", "default_quantity": 1}, {"sku": "263860", "default_quantity": 1}]
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            _code, sent, _table = self.go(folder, report=report, api_rows=api_rows)
+        self.assertEqual({row["sku"]: row["quantity"] for batch in sent for row in batch}, {"307679": 10, "263860": 10})
+
+    def test_unusable_report_uses_previous_table(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
+            import ship_kind
+
+            ship_kind.save_table(
+                Path(folder) / "amazon_ship_groups.json",
+                {"307679": "メーカー直送（宅配便）", "263860": "倉庫（メール便）"},
+                datetime(2026, 12, 18, 16, 0),
+            )
+            code, sent, _table = self.go(folder, report=self.report([], state="ERROR"), api_rows=self.API, dry_run=True)
+            rows = {row["出品者SKU"]: row for row in read_audit(Path(folder))}
+        self.assertEqual(code, 0)
+        self.assertEqual(rows["307679"]["送るかどうか"], "送らない（メーカー直送）")
+        self.assertEqual(rows["263860"]["更新後数量"], "2")
+        self.assertIn("前の回の配送パターンの表（2026-12-18 16:00 作成）を使いました", out.getvalue())
+
+    def test_unusable_report_without_table_fails_and_sends_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
+            code, sent, _table = self.go(folder, report=self.report([], state="ERROR"), api_rows=self.API)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(sent, [])
+        self.assertIn("配送パターンの表がありません", out.getvalue())
+
+    def test_api_only_sku_reads_its_pattern(self) -> None:
+        report = self.report([("307679", "1", ""), ("263860", "1", "")])
+        api_rows = self.API + [{"sku": "350980", "default_quantity": 1}, {"sku": "499119", "default_quantity": 1}]
+        groups = {"350980": "メーカー直送（宅配便）"}  # 499119 は読めない（None）
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
+            _code, sent, _table = self.go(folder, report=report, api_rows=api_rows, groups=groups, dry_run=True)
+            rows = {row["出品者SKU"]: row for row in read_audit(Path(folder))}
+        self.assertEqual(rows["350980"]["送るかどうか"], "送らない（メーカー直送）")
+        self.assertEqual(rows["499119"]["送るかどうか"], "送らない（配送パターン不明）")
+        self.assertEqual(rows["499119"]["配送パターン"], "不明")
+        self.assertIn("no pattern 1", out.getvalue())
+
+    def test_unknown_pattern_is_parcel_and_noted(self) -> None:
+        report = self.report([("307679", "1", "新しいパターン"), ("263860", "1", "")])
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as out:
+            _code, _sent, _table = self.go(folder, report=report, api_rows=self.API, dry_run=True)
+            rows = {row["出品者SKU"]: row for row in read_audit(Path(folder))}
+        self.assertEqual(rows["307679"]["更新後数量"], "10")
+        self.assertIn("知らない配送パターンがあります（宅配便として送りました）: 新しいパターン 1件", out.getvalue())
 
 
 if __name__ == "__main__":

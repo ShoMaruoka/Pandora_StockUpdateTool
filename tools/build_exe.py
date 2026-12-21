@@ -25,6 +25,7 @@ ENGINE_DIR = ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FI
 HIDDEN = (
     "amazon_listings",
     "amazon_report",
+    "amazon_ship_pattern",  # API にだけある SKU の配送パターンを読む（No.48）
     "business_day",
     "item_master",
     "logiless_api",

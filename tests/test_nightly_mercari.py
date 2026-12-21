@@ -37,10 +37,10 @@ class Fakes:
 
     def __init__(self, variants=None, wholesale=None, free=None):
         self.variants = variants if variants is not None else [variant("307679", 1), variant("263860", 4), variant("999999", 3)]
-        # 調整在庫は倉庫合計の半分の切り上げ。307679 → 2、263860 → 2（ロジレス 2 を足して 4）、111111 → 0。
+        # 倉庫の在庫の合計（No.48 から ÷2 しない）。307679 → 2、263860 → 2（ロジレス 2 を足して 4）、111111 → 0。
         self.wholesale = wholesale or {
-            "307679": {120: 4},
-            "263860": {120: 3},
+            "307679": {120: 2},
+            "263860": {120: 2},
             "111111": {120: 0},
         }
         self.free = free if free is not None else {"263860": 2}
@@ -270,6 +270,67 @@ class MainTest(unittest.TestCase):
         ), mock.patch.object(nightly_mercari, "_notify"), redirect_stdout(io.StringIO()):
             nightly_mercari._main(["--force", "--dry-run"])
         closed.assert_not_called()
+
+
+
+class ShipKindRunTest(RunTest):
+    """No.48: Amazon の配送パターンの表で配送区分を決める。"""
+
+    def save(self, groups, created=NOW):
+        import ship_kind
+
+        path = self.out / "amazon_ship_groups.json"
+        ship_kind.save_table(path, groups, created)
+        return path
+
+    def fakes(self):
+        return Fakes(
+            variants=[variant("307679", 50), variant("263860", 1), variant("263860x2", 1), variant("499119", 1)],
+            wholesale={
+                "307679": {120: 3},
+                "263860": {120: 2, 405: 8},
+                "499119": {120: 1, 150: 4},
+            },
+            free={},
+        )
+
+    def test_kinds_from_amazon_table(self) -> None:
+        table = self.save({"307679": "メーカー直送（宅配便）", "263860": "倉庫（メール便）", "263860x5": "移行された配送パターン（倉庫-宅配便）"})
+        fakes = self.fakes()
+        self.assertEqual(self.run_job(fakes, ship_table_path=table), 0)
+        sent = {item["sku"]: item["quantity"] for batch in fakes.batches for item in batch}
+        # 263860 はメール便（同じ SKU）で 大阪第２ の 8 を入れない。263860x2 は WebCD で分かれたので宅配便（10÷2=5）。
+        # 499119 は Amazon に無いので宅配便（5 倉庫）。307679 はメーカー直送で送らず、急減にもしない。
+        self.assertEqual(sent, {"263860": 2, "263860x2": 5, "499119": 5})
+        audit = self.audit()
+        self.assertEqual(audit["307679"]["送るかどうか"], "送らない（メーカー直送）")
+        self.assertEqual(audit["307679"]["更新後数量"], "50")
+        self.assertEqual(audit["307679"]["配送区分"], "メーカー直送（同じ SKU）")
+        self.assertEqual(audit["263860"]["配送区分"], "メール便（同じ SKU）")
+        self.assertEqual(audit["263860x2"]["配送区分"], "宅配便（WebCD で区分が分かれた）")
+        self.assertEqual(audit["499119"]["配送区分"], "宅配便（Amazon に無い）")
+        self.assertIn("direct 1", self.printed)
+        self.assertNotIn("急減", fakes.notices[0]["message"])
+
+    def test_missing_table_fails_and_sends_nothing(self) -> None:
+        fakes = self.fakes()
+        self.assertEqual(self.run_job(fakes, ship_table_path=self.out / "amazon_ship_groups.json"), 1)
+        self.assertEqual(fakes.batches, [])
+        self.assertIn("配送パターンの表がありません", fakes.notices[0]["message"])
+
+    def test_old_table_fails(self) -> None:
+        table = self.save({"307679": ""}, created=datetime(2026, 12, 3, 15, 59))
+        fakes = self.fakes()
+        self.assertEqual(self.run_job(fakes, ship_table_path=table), 1)
+        self.assertEqual(fakes.batches, [])
+        self.assertIn("古すぎます", fakes.notices[0]["message"])
+
+    def test_sku_option_on_direct_succeeds_without_sending(self) -> None:
+        table = self.save({"307679": "メーカー直送（宅配便）"})
+        fakes = self.fakes()
+        self.assertEqual(self.run_job(fakes, ship_table_path=table, sku="307679"), 0)
+        self.assertEqual(fakes.ones, [])
+        self.assertIn("メーカー直送のため送りません", self.printed)
 
 
 if __name__ == "__main__":

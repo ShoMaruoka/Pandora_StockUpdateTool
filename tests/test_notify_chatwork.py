@@ -273,7 +273,7 @@ class NotifyChatworkTest(unittest.TestCase):
                 Path(folder),
                 dry_run=True,
                 sku="485706",
-                fetch_wholesale=lambda: {"485706": {120: 51}},
+                fetch_wholesale=lambda: {"485706": {120: 26}},
                 fetch_free=lambda: {},
                 fetch_listings=lambda: {
                     "complete": True,
@@ -320,7 +320,7 @@ class NotifyChatworkTest(unittest.TestCase):
                 Path(folder),
                 dry_run=False,
                 sku="485706",
-                fetch_wholesale=lambda: {"485706": {120: 51}},
+                fetch_wholesale=lambda: {"485706": {120: 26}},
                 fetch_free=lambda: {},
                 fetch_listings=lambda: {"complete": False, "declared": 2, "listings": [{"sku": "485706", "default_quantity": 0}]},
                 fetch_quotes=lambda _numbers: {},
@@ -369,7 +369,7 @@ class NotifyChatworkTest(unittest.TestCase):
 def _two_skus() -> dict:
     return {
         "sku": "485706",
-        "fetch_wholesale": lambda: {"485706": {120: 51}, "307679": {120: 4}},
+        "fetch_wholesale": lambda: {"485706": {120: 26}, "307679": {120: 2}},
         "fetch_free": lambda: {},
         "fetch_listings": lambda: {
             "complete": True,

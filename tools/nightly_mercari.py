@@ -1,4 +1,4 @@
-"""メルカリShops の在庫更新（平日 16:00）。dry-run は監査までで、在庫数は送らない。
+"""メルカリShops の在庫更新（営業日の 11:00・13:30・16:00）。dry-run は監査までで、在庫数は送らない。
 
 仕様: docs/メルカリ在庫更新_仕様.md。在庫の取得・計算・営業日の判定・通知は、夜間在庫更新（nightly_amazon）と同じものを使う。
 """
@@ -16,7 +16,7 @@ sys.path.insert(0, str(SOURCE_ROOT / "全モール在庫更新ツール（EC_Inv
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import nightly_amazon as shared  # noqa: E402
-from adjusted_stock import adjusted_stock  # noqa: E402
+from adjusted_stock import warehouse_stock  # noqa: E402
 from engine import build_master, parse_sku  # noqa: E402
 from item_master import webcd_key  # noqa: E402
 from mercari_gate import MercariRun, decide, planned_quantity, target_variants  # noqa: E402
@@ -24,20 +24,29 @@ from mercari_products import ListUnavailable, TooManyRejected, check_count, load
 from notify_chatwork import MERCARI, build_notice, build_notices, rejected_columns, updated_columns, with_elapsed, zeroed_rows  # noqa: E402
 from quote_stock import quote_quantity  # noqa: E402
 from secrets_dir import app_root  # noqa: E402
+import ship_kind  # noqa: E402
+from ship_kind import DIRECT, MAIL, PARCEL  # noqa: E402
 
 ROOT = app_root()
 EXIT = {"sent": 0, "failed": 1}
 SKU = MERCARI["sku"]
-AUDIT_COLUMNS = updated_columns(MERCARI) + ["送るかどうか", "備考"]
+AUDIT_COLUMNS = updated_columns(MERCARI) + ["送るかどうか", "配送区分", "備考"]
+DIRECT_MARK = "送らない（メーカー直送）"
 
 
-def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_variants, send_batch, send_one, fetch_quotes=None, sku=None, now=None, notify=None, counts_path=None, fetch_regular=None, elapsed=None) -> int:
-    """在庫とメルカリの SKU を読み、監査 CSV を書いてから送る。dry-run は送らない。sku があればその1件だけ送る。"""
+def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_variants, send_batch, send_one, fetch_quotes=None, sku=None, now=None, notify=None, counts_path=None, fetch_regular=None, elapsed=None, ship_table_path=None) -> int:
+    """在庫とメルカリの SKU を読み、監査 CSV を書いてから送る。dry-run は送らない。sku があればその1件だけ送る。
+
+    ship_table_path があるとき、Amazon の配送パターンの表（夜間在庫更新が書く）で SKU の配送区分を決める（No.48）。
+    表が無い・読めない・7 日より古いときは failed にして送らない。
+    """
     output_dir = Path(output_dir)
     warehouses = fetch_wholesale()
     free = fetch_free()
-    adjusted = {str(webcd): adjusted_stock(rows) for webcd, rows in warehouses.items()}
-    master = build_master(adjusted, free)
+    parcel_stock = {str(webcd): warehouse_stock(rows, PARCEL) for webcd, rows in warehouses.items()}
+    mail_stock = {str(webcd): warehouse_stock(rows, MAIL) for webcd, rows in warehouses.items()}
+    master = build_master(parcel_stock, free)
+    mail_master = build_master(mail_stock, free)
 
     list_reason = ""
     try:
@@ -53,20 +62,30 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_variants, sen
             save_counts(counts_path, len(targets))
     print(f"variants {len(variants)} targets {len(targets)}")
 
+    kinds = None
+    whys: dict[str, str] = {}
+    if ship_table_path is not None and not list_reason:
+        table = ship_kind.load_table(ship_table_path, now or datetime.now())
+        if not table["ok"]:
+            list_reason = table["reason"] + "。メーカー直送が分からないため送っていません"
+        else:
+            print(f"ship table {table['created_at']:%Y-%m-%d %H:%M} rows {len(table['groups'])}")
+            by_webcd = ship_kind.webcd_kinds(table["groups"])
+            kinds = {}
+            for row in targets:
+                code = str(row["sku"]).strip()
+                kinds[code], whys[code] = ship_kind.mercari_kind(code, table["groups"], by_webcd)
+
     quote_numbers = sorted({str(row["sku"]).strip() for row in targets if parse_sku(str(row["sku"]).strip()).operation == "quote"})
     bundles = {} if fetch_quotes is None or not quote_numbers else fetch_quotes(quote_numbers)
-    available = {key: int(info["available"]) for key, info in master.items()}
-    quotes = {}
-    for number in quote_numbers:
-        bundle = bundles.get(number)
-        result = quote_quantity(None if bundle is None else bundle["header"], [] if bundle is None else bundle["lines"], available)
-        if result is not None:
-            quotes[number] = result
+    quotes = _quotes(quote_numbers, bundles, master)
+    mail_quotes = _quotes(quote_numbers, bundles, mail_master)
 
     if list_reason:
         decision = MercariRun("failed", len(targets), 0, 0, list_reason)
     else:
-        decision = decide(targets, master, quotes)
+        decision = decide(targets, master, quotes, kinds=kinds, mail_master=mail_master, mail_quotes=mail_quotes)
+    masters = {PARCEL: (master, quotes), MAIL: (mail_master, mail_quotes)}
 
     stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
     audit_path = output_dir / f"mercari_audit_{stamp}.csv"
@@ -79,10 +98,10 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_variants, sen
             sending = {target["sku"]} if target is not None else set()
         else:
             sending = {item["sku"] for item in decision.updates}
-    audit_rows = [_audit_row(row, master, quotes, decision, sending) for row in targets]
+    audit_rows = [_audit_row(row, masters, decision, sending, kinds, whys) for row in targets]
     shared._write_csv(audit_path, AUDIT_COLUMNS, audit_rows)
     print(f"action {decision.action}")
-    print(f"listed {decision.listed} planned {len(sending)} unchanged {len(decision.unchanged)} held {len(decision.held)} skipped {decision.skipped} duplicated {len(decision.duplicated)}")
+    print(f"listed {decision.listed} planned {len(sending)} unchanged {len(decision.unchanged)} held {len(decision.held)} skipped {decision.skipped} duplicated {len(decision.duplicated)} direct {len(decision.direct)}")
     print(f"quote decided {len(quotes)} skipped {len(quote_numbers) - len(quotes)}")
     if decision.reason:
         print(f"reason {decision.reason}")
@@ -153,7 +172,9 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_variants, sen
             reason += f" 未送信 {remaining} 件"
         exit_code = EXIT["failed"]
     elif sku and decision.action == "sent" and target is None:
-        if any(item["sku"] == str(sku) for item in decision.held) or str(sku) in decision.unchanged:
+        if str(sku) in decision.direct:
+            print(f"note {sku} は配送区分がメーカー直送のため送りません")
+        if any(item["sku"] == str(sku) for item in decision.held) or str(sku) in decision.unchanged or str(sku) in decision.direct:
             action, reason, exit_code = "sent", "", EXIT["sent"]
         else:
             action, reason, exit_code = "failed", "数量が決まらないSKUです", EXIT["failed"]
@@ -189,9 +210,35 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_variants, sen
     return exit_code
 
 
-def _audit_row(row: dict, master: dict, quotes: dict, decision: MercariRun, sending: set) -> dict:
+def _quotes(numbers: list[str], bundles: dict, master: dict) -> dict:
+    """見積番号の SKU ごとの数量。区分ごとの master で 1 回ずつ呼ぶ。"""
+    available = {key: int(info["available"]) for key, info in master.items()}
+    quotes = {}
+    for number in numbers:
+        bundle = bundles.get(number)
+        result = quote_quantity(None if bundle is None else bundle["header"], [] if bundle is None else bundle["lines"], available)
+        if result is not None:
+            quotes[number] = result
+    return quotes
+
+
+def _audit_row(row: dict, masters: dict, decision: MercariRun, sending: set, kinds: dict | None = None, whys: dict | None = None) -> dict:
     sku = str(row["sku"]).strip()
     old = int(row.get("stock") or 0)
+    kind = (kinds or {}).get(sku, PARCEL)
+    ship_label = "" if kinds is None else ship_kind.label(kind, (whys or {}).get(sku, ""))
+    if kind == DIRECT and sku not in decision.duplicated:
+        return {
+            SKU: sku,
+            "WebCD": parse_sku(sku).webcd or "",
+            "商品名": str(row.get("name") or ""),
+            "更新前数量": str(old),
+            "更新後数量": str(old),
+            "送るかどうか": DIRECT_MARK,
+            "配送区分": ship_label,
+            "備考": "" if decision.action == "sent" else "送信なし（失敗）",
+        }
+    master, quotes = masters[MAIL if kind == MAIL else PARCEL]
     planned = planned_quantity(sku, master, quotes)
     held = {item["sku"] for item in decision.held}
     if sku in decision.duplicated:
@@ -216,6 +263,7 @@ def _audit_row(row: dict, master: dict, quotes: dict, decision: MercariRun, send
         "更新前数量": str(old),
         "更新後数量": str(after),
         "送るかどうか": "送る" if sku in sending else "送らない",
+        "配送区分": ship_label,
         "備考": note,
     }
 
@@ -278,6 +326,7 @@ def _main(args: list[str]) -> int:
             fetch_quotes=shared._fetch_quotes,
             fetch_regular=shared._fetch_regular,
             counts_path=ROOT / "output" / "mercari_counts.json",
+            ship_table_path=ROOT / "output" / ship_kind.TABLE_NAME,
             notify=None if dry_run else _notify,
             elapsed=elapsed,
         )

@@ -15,16 +15,18 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE_ROOT / "全モール在庫更新ツール（EC_Inventory_App_v05_FIX）"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from adjusted_stock import adjusted_stock  # noqa: E402
+from adjusted_stock import warehouse_stock  # noqa: E402
 from amazon_gate import AmazonRun, decide  # noqa: E402
 from amazon_patch import PatchRejected, ReadbackPending, one_update  # noqa: E402
-from amazon_report import choose_listings, load_counts, next_counts, save_counts  # noqa: E402
+from amazon_report import choose_listings, load_counts, next_counts, save_counts, ship_groups  # noqa: E402
 from business_day import closed_reason, is_company_closed  # noqa: E402
 from engine import build_master, calc, parse_sku  # noqa: E402
 from item_master import webcd_key  # noqa: E402
 from notify_chatwork import REJECTED_COLUMNS, UPDATED_COLUMNS, build_notice, build_notices, format_elapsed, with_elapsed, zeroed_rows  # noqa: E402
 from quote_stock import quote_quantity  # noqa: E402
 from secrets_dir import app_root  # noqa: E402
+import ship_kind  # noqa: E402
+from ship_kind import DIRECT, MAIL, PARCEL  # noqa: E402
 
 # output を置くフォルダ。exe のときは exe の横。
 ROOT = app_root()
@@ -32,25 +34,34 @@ ROOT = app_root()
 EXIT = {"sent": 0, "held": 2, "failed": 1}
 # Amazon が SKU 単位で拒否した件数がこれを超えたら、異常とみなして止める。
 MAX_REJECTED = 20
-AUDIT_COLUMNS = ["出品者SKU", "WebCD", "商品名", "更新前数量", "更新後数量", "送るかどうか"]
-STOCK_COLUMNS = ["WebCD", "調整在庫"]
+AUDIT_COLUMNS = ["出品者SKU", "WebCD", "商品名", "更新前数量", "更新後数量", "送るかどうか", "配送パターン"]
+STOCK_COLUMNS = ["WebCD", "宅配便用", "メール便用"]
+DIRECT_MARK = "送らない（メーカー直送）"
+NO_PATTERN_MARK = "送らない（配送パターン不明）"
 
 
-def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, send, fetch_quotes=None, sku=None, now=None, notify=None, notify_held=False, fetch_report=None, counts_path=None, verify_listing=None, fetch_regular=None, elapsed=None) -> int:
+def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, send, fetch_quotes=None, sku=None, now=None, notify=None, notify_held=False, fetch_report=None, counts_path=None, verify_listing=None, fetch_regular=None, elapsed=None, ship_table_path=None, fetch_ship_group=None) -> int:
     """在庫と出品を読み、監査 CSV を書いてから送る。dry-run は送らない。sku があればその1件だけ送る。
 
     fetch_report があるとき、出品一覧は出品レポートと API 一覧の和集合にする。
     verify_listing は、API にだけある SKU の出品者出荷数量を読み直す（出品が無ければ None）。
     fetch_regular は、WebCD ごとの定番在庫（T410商品）を読む。送信のあとに、0 にした SKU の分だけ呼ぶ。
     elapsed は、起動からの秒数を返す。最初の投稿に処理時間として書く。
+    ship_table_path があるとき、SKU ごとの配送パターンで在庫と送るかどうかを決める（No.48）。
+    レポートが使えた回はレポートの配送パターンを使って表を書き直し、使えない回は表を読む。
+    fetch_ship_group は、API にだけある SKU の配送パターン名を返す（分からなければ None）。
     """
     output_dir = Path(output_dir)
     warehouses = fetch_wholesale()
     free = fetch_free()
     catalog = fetch_listings()
-    adjusted = {str(webcd): adjusted_stock(rows) for webcd, rows in warehouses.items()}
-    master = build_master(adjusted, free)
+    parcel_stock = {str(webcd): warehouse_stock(rows, PARCEL) for webcd, rows in warehouses.items()}
+    mail_stock = {str(webcd): warehouse_stock(rows, MAIL) for webcd, rows in warehouses.items()}
+    master = build_master(parcel_stock, free)
+    mail_master = build_master(mail_stock, free)
     listings = list(catalog.get("listings") or [])
+    report_rows: list[dict] = []
+    report_used = False
     declared = int(catalog.get("declared") or 0)
     list_ok = bool(catalog.get("complete"))
     list_reason = "出品一覧が不足しています"
@@ -63,6 +74,8 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
             report = None
         choice = choose_listings(report, catalog, previous)
         notes = list(choice["notes"])
+        report_used = bool(choice["report_used"])
+        report_rows = list((report or {}).get("rows") or [])
         if counts_path is not None:
             save_counts(
                 counts_path,
@@ -94,23 +107,26 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
             )
         for note in notes:
             print(f"note {note}")
+    kinds = None
+    names: dict[str, str] = {}
+    table_reason = ""
+    if ship_table_path is not None and list_ok:
+        names, table_reason = _ship_names(listings, report_rows, report_used, ship_table_path, fetch_ship_group, now, notes)
+        kinds = {key: ship_kind.kind_of(value) for key, value in names.items()}
+        unknown = Counter(value.strip() for value in names.values() if ship_kind.is_unknown(value))
+        if unknown:
+            notes.append("知らない配送パターンがあります（宅配便として送りました）: " + "、".join(f"{name} {count}件" for name, count in sorted(unknown.items())))
     quote_numbers = [str(row.get("sku") or "") for row in listings if parse_sku(str(row.get("sku") or "")).operation == "quote"]
     bundles = {} if fetch_quotes is None else fetch_quotes(quote_numbers)
-    available = {key: int(info["available"]) for key, info in master.items()}
-    quotes = {}
-    for number in quote_numbers:
-        bundle = bundles.get(number)
-        result = quote_quantity(
-            None if bundle is None else bundle["header"],
-            [] if bundle is None else bundle["lines"],
-            available,
-        )
-        if result is not None:
-            quotes[number] = result
-    if list_ok:
-        decision = decide(listings, master, declared, quotes)
-    else:
+    quotes = _quotes(quote_numbers, bundles, master)
+    mail_quotes = _quotes(quote_numbers, bundles, mail_master)
+    if not list_ok:
         decision = AmazonRun("failed", len(listings), 0, 0, list_reason)
+    elif table_reason:
+        decision = AmazonRun("failed", len(listings), 0, 0, table_reason)
+    else:
+        decision = decide(listings, master, declared, quotes, kinds=kinds, mail_master=mail_master, mail_quotes=mail_quotes)
+    masters = {PARCEL: (master, quotes), MAIL: (mail_master, mail_quotes)}
 
     target = _target_for_sku(decision, listings, master, quotes, sku)
     stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
@@ -119,11 +135,11 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
     _write_csv(
         stock_path,
         STOCK_COLUMNS,
-        [{"WebCD": webcd, "調整在庫": str(qty)} for webcd, qty in sorted(adjusted.items())],
+        [{"WebCD": webcd, "宅配便用": str(qty), "メール便用": str(mail_stock.get(webcd, 0))} for webcd, qty in sorted(parcel_stock.items())],
     )
     send_sku = None if dry_run or target is None else str(sku)
     audit_rows = [
-        _audit_row(row, master, decision, quotes, send_sku, requested_sku=sku, dry_run=dry_run) for row in listings
+        _audit_row(row, masters, decision, kinds, names, send_sku, requested_sku=sku, dry_run=dry_run) for row in listings
     ]
     _write_csv(audit_path, AUDIT_COLUMNS, audit_rows)
     shapes = Counter()
@@ -193,6 +209,9 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
             print(f"rejected file {rejected_path}")
     print(f"planned {decision.sent if decision.action == 'sent' else 0}")
     print(f"unchanged {len(decision.unchanged)}")
+    print(f"direct {len(decision.direct)}")
+    if decision.no_pattern:
+        print(f"no pattern {len(decision.no_pattern)}")
     print(f"requests {attempted}")
     if sku:
         print(f"target {sku} " + ("none" if target is None else f"quantity {target['quantity']}"))
@@ -236,7 +255,9 @@ def run(output_dir, *, dry_run, fetch_wholesale, fetch_free, fetch_listings, sen
         notice_reason = ""
         exit_code = EXIT["sent"]
     elif sku and target is None and decision.action == "sent":
-        if any(item["sku"] == str(sku) for item in decision.held) or str(sku) in decision.unchanged:
+        if str(sku) in decision.direct:
+            print(f"note {sku} は配送パターンがメーカー直送のため送りません")
+        if any(item["sku"] == str(sku) for item in decision.held) or str(sku) in decision.unchanged or str(sku) in decision.direct:
             notice_action = "sent"
             notice_reason = ""
             exit_code = EXIT["sent"]
@@ -365,6 +386,8 @@ def _main(args: list[str]) -> int:
             fetch_report=_fetch_report,
             counts_path=ROOT / "output" / "amazon_counts.json",
             verify_listing=_verify_listing,
+            ship_table_path=ROOT / "output" / ship_kind.TABLE_NAME,
+            fetch_ship_group=_fetch_ship_group,
             fetch_regular=_fetch_regular,
             send=_refuse_send if dry_run else (_send_one if sku else _send_all),
             notify=None if dry_run else _notify,
@@ -445,10 +468,66 @@ def _target_for_sku(decision: AmazonRun, listings: list[dict], master: dict, quo
     return one_update(decision, sku)
 
 
-def _audit_row(row: dict, master: dict, decision: AmazonRun, quotes: dict, send_sku: str | None = None, requested_sku: str | None = None, dry_run: bool = False) -> dict:
+def _quotes(numbers: list[str], bundles: dict, master: dict) -> dict:
+    """見積SKU ごとの数量。区分ごとの master で 1 回ずつ呼ぶ。"""
+    available = {key: int(info["available"]) for key, info in master.items()}
+    quotes = {}
+    for number in numbers:
+        bundle = bundles.get(number)
+        result = quote_quantity(
+            None if bundle is None else bundle["header"],
+            [] if bundle is None else bundle["lines"],
+            available,
+        )
+        if result is not None:
+            quotes[number] = result
+    return quotes
+
+
+def _ship_names(listings, report_rows, report_used, table_path, fetch_ship_group, now, notes) -> tuple[dict, str]:
+    """SKU → 配送パターン名と、表が使えず止めるときの理由。分からない SKU は入れない（送らない）。"""
+    stamp = now or datetime.now()
+    if report_used:
+        from_report = ship_groups(report_rows)
+        try:
+            ship_kind.save_table(table_path, from_report, stamp)
+        except OSError:
+            print("note 配送パターンの表を書けませんでした")
+        names = {}
+        for row in listings:
+            seller_sku = str(row.get("sku") or "")
+            if seller_sku in from_report:
+                names[seller_sku] = from_report[seller_sku]
+            elif fetch_ship_group is not None:
+                found = fetch_ship_group(seller_sku)
+                if found is not None:
+                    names[seller_sku] = found
+        return names, ""
+    table = ship_kind.load_table(table_path, stamp)
+    if not table["ok"]:
+        return {}, table["reason"] + "。メーカー直送が分からないため送っていません"
+    notes.append(f"前の回の配送パターンの表（{table['created_at']:%Y-%m-%d %H:%M} 作成）を使いました。")
+    groups = table["groups"]
+    return {str(row.get("sku") or ""): groups[str(row.get("sku") or "")] for row in listings if str(row.get("sku") or "") in groups}, ""
+
+
+def _audit_row(row: dict, masters: dict, decision: AmazonRun, kinds: dict | None, names: dict, send_sku: str | None = None, requested_sku: str | None = None, dry_run: bool = False) -> dict:
     sku = str(row.get("sku") or "")
     parsed = parse_sku(sku)
     old = row.get("default_quantity")
+    kind = PARCEL if kinds is None else kinds.get(sku)
+    pattern = "" if kinds is None else (names.get(sku, "") if kind is not None else "不明")
+    if kind in (DIRECT, None):
+        return {
+            "出品者SKU": sku,
+            "WebCD": parsed.webcd or "",
+            "商品名": str(row.get("name") or ""),
+            "更新前数量": "" if old is None else str(old),
+            "更新後数量": "",
+            "送るかどうか": DIRECT_MARK if kind == DIRECT else NO_PATTERN_MARK,
+            "配送パターン": pattern,
+        }
+    master, quotes = masters[MAIL if kind == MAIL else PARCEL]
     if parsed.operation == "quote":
         found = quotes.get(sku)
         webcd = "" if found is None else found["webcd"]
@@ -469,6 +548,7 @@ def _audit_row(row: dict, master: dict, decision: AmazonRun, quotes: dict, send_
         "更新前数量": "" if old is None else str(old),
         "更新後数量": "" if after is None else str(after),
         "送るかどうか": "送る" if will_send else "送らない",
+        "配送パターン": pattern,
     }
 
 
@@ -540,6 +620,25 @@ def _verify_listing(seller_sku: str):
 
         _reader = make_reader()
     return _reader(seller_sku)
+
+
+_patterns = None
+
+
+def _fetch_ship_group(seller_sku: str) -> str | None:
+    """API にだけある SKU の配送パターン名。属性が無ければ空（宅配便）。読めない・名前が分からなければ None（送らない）。"""
+    global _patterns
+    try:
+        if _patterns is None:
+            from amazon_ship_pattern import make_patterns
+
+            _patterns = make_patterns()
+        group, product_type = _patterns.group(seller_sku)
+        if not group:
+            return ""
+        return _patterns.name(group, product_type)
+    except (Exception, SystemExit):
+        return None
 
 
 def _fetch_regular(webcds: list[str]) -> dict:

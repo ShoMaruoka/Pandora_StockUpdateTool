@@ -78,7 +78,7 @@ class AmazonPatchTest(unittest.TestCase):
                 Path(folder),
                 dry_run=False,
                 sku="307679",
-                fetch_wholesale=lambda: {"307679": {120: 5}, "263860": {120: 4}},
+                fetch_wholesale=lambda: {"307679": {120: 3}, "263860": {120: 2}},
                 fetch_free=lambda: {},
                 fetch_listings=lambda: {
                     "complete": True,
@@ -105,7 +105,7 @@ class AmazonPatchTest(unittest.TestCase):
                 Path(folder),
                 dry_run=False,
                 sku="307679",
-                fetch_wholesale=lambda: {"307679": {120: 5}, "263860": {120: 4}},
+                fetch_wholesale=lambda: {"307679": {120: 3}, "263860": {120: 2}},
                 fetch_free=lambda: {},
                 fetch_listings=lambda: {
                     "complete": True,
@@ -137,7 +137,7 @@ class AmazonPatchTest(unittest.TestCase):
                 Path(folder),
                 dry_run=False,
                 sku="263860",
-                fetch_wholesale=lambda: {"307679": {120: 5}, "263860": {120: 4}},
+                fetch_wholesale=lambda: {"307679": {120: 3}, "263860": {120: 2}},
                 fetch_free=lambda: {},
                 fetch_listings=lambda: {
                     "complete": True,
@@ -164,7 +164,7 @@ class AmazonPatchTest(unittest.TestCase):
                 Path(folder),
                 dry_run=False,
                 sku="307679",
-                fetch_wholesale=lambda: {"307679": {120: 5}},
+                fetch_wholesale=lambda: {"307679": {120: 3}},
                 fetch_free=lambda: {},
                 fetch_listings=lambda: {
                     "complete": False,
