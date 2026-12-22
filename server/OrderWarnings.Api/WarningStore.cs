@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace OrderWarnings.Api;
@@ -15,10 +16,15 @@ public sealed record UserDto(long Id, string Name, bool IsAdmin, bool Active);
 public sealed record WarningDto(
     long Id, string ImportedAt, string CsvName, string Category, string OrderNo, string OrderRef, string LineNo,
     string Webcd, string Content, string Status, long? ResolvedById, string? ResolvedBy, string? ResolvedAt, string? Memo,
-    string? RmsStatus = null, string? RmsSentAt = null, string? RmsReason = null);
+    string? RmsStatus = null, string? RmsSentAt = null, string? RmsReason = null,
+    string Mall = MallRules.Other,
+    string? SupplierCd = null, string? SupplierName = null, string? Cutoff = null, long? Shortage = null);
 
 public sealed record WarningList(
     IReadOnlyList<WarningDto> Items, bool Truncated, int OpenTotal, IReadOnlyDictionary<string, int> OpenByCategory);
+
+/// <summary>期間の取込の件数の合計（No.57 の③）。Runs は取り込んだ回の数。</summary>
+public sealed record RunSummary(long Runs, long Successes, long Warnings);
 
 public sealed record AlreadyDone(long Id, string? By, string? At);
 
@@ -43,6 +49,10 @@ public sealed class WarningStore
     public const int MaxIds = 500;
     public const string ActionResolve = "resolve";
     public const string ActionReopen = "reopen";
+    /// <summary>注残取込が、原因の解消した警告を済みにした（No.57）。処理者は空で、名前は AutoName で返す。</summary>
+    public const string ActionAuto = "auto";
+    public const string AutoName = "自動";
+    private const string ResolvedByName = "CASE WHEN w.status = 'done' AND w.resolved_by IS NULL THEN '" + AutoName + "' ELSE u.name END";
     private const string TimeFormat = "yyyy-MM-dd HH:mm:ss";
 
     private readonly string _connectionString;
@@ -102,11 +112,34 @@ public sealed class WarningStore
                 {
                     Execute(conn, null, "PRAGMA journal_mode = WAL;");
                     Execute(conn, null, Schema);
+                    AddMissingColumns(conn);
                     _schemaReady = true;
                 }
             }
         }
         return conn;
+    }
+
+    /// <summary>前の版の warning に無い列（No.57）。tools/order_warnings_store.py の ADDED_COLUMNS と同じにする。</summary>
+    private static readonly (string Name, string Type)[] AddedColumns =
+    {
+        ("supplier_cd", "TEXT"), ("supplier_name", "TEXT"), ("cutoff", "TEXT"), ("shortage", "INTEGER"),
+    };
+
+    private static void AddMissingColumns(SqliteConnection conn)
+    {
+        var have = Query(conn, null, "SELECT name FROM pragma_table_info('warning')", r => r.GetString(0));
+        foreach (var (name, type) in AddedColumns.Where(c => !have.Contains(c.Name)))
+        {
+            try
+            {
+                Execute(conn, null, $"ALTER TABLE warning ADD COLUMN {name} {type}");
+            }
+            catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.Ordinal))
+            {
+                // 同時に開いた注残取込が先に足した
+            }
+        }
     }
 
     private string Now() => _time.GetLocalNow().ToString(TimeFormat, CultureInfo.InvariantCulture);
@@ -261,7 +294,7 @@ public sealed class WarningStore
 
     // ---- 警告 ----
 
-    public WarningList ListWarnings(string? status, string? category, string? q, string? from, string? to)
+    public WarningList ListWarnings(string? status, string? category, string? q, string? from, string? to, string? mall = null)
     {
         var where = new List<string>();
         var args = new List<(string, object?)>();
@@ -301,30 +334,91 @@ public sealed class WarningStore
             args.Add(("$to", toDate.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 00:00:00"));
         }
 
+        var mallCode = (mall ?? "").Trim();
+        if (mallCode.Length > 0 && !MallRules.All.Contains(mallCode))
+        {
+            throw new ApiException(400, "mall の値が正しくありません。画面を開き直してください。");
+        }
+
         using var conn = Open();
+        var (ids, truncated) = PickRows(conn, where, args, mallCode);
         var sql = "SELECT w.id, w.imported_at, w.csv_name, w.category, w.order_no, w.order_ref, w.line_no, w.webcd, w.content, "
-            + "w.status, w.resolved_by, u.name, w.resolved_at, w.memo, m.status, m.sent_at, m.reason "
+            + "w.status, w.resolved_by, " + ResolvedByName + ", w.resolved_at, w.memo, m.status, m.sent_at, m.reason, "
+            + "w.supplier_cd, w.supplier_name, w.cutoff, w.shortage "
             + "FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by "
             // RMS の送る待ちは、消し込んだときに同じ時刻で足している（No.51）
             + "LEFT JOIN rms_memo m ON m.id = (SELECT x.id FROM rms_memo x WHERE w.status = 'done' AND x.order_ref = w.order_ref "
             + "AND x.created_at = w.resolved_at ORDER BY x.id DESC LIMIT 1)"
-            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
-            + $" ORDER BY w.imported_at DESC, w.id DESC LIMIT {MaxRows + 1}";
+            + " WHERE w.id IN (SELECT value FROM json_each($ids)) ORDER BY w.imported_at DESC, w.id DESC";
         var items = Query(conn, null, sql, r => new WarningDto(
             r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6),
             r.GetString(7), r.GetString(8), r.GetString(9),
             r.IsDBNull(10) ? null : r.GetInt64(10), r.IsDBNull(11) ? null : r.GetString(11),
             r.IsDBNull(12) ? null : r.GetString(12), r.IsDBNull(13) ? null : r.GetString(13),
             r.IsDBNull(14) ? null : r.GetString(14), r.IsDBNull(15) ? null : r.GetString(15),
-            r.IsDBNull(16) ? null : r.GetString(16)), args.ToArray());
-        var truncated = items.Count > MaxRows;
-        if (truncated)
-        {
-            items = items.Take(MaxRows).ToList();
-        }
+            r.IsDBNull(16) ? null : r.GetString(16), MallRules.Detect(r.GetString(5)),
+            r.IsDBNull(17) ? null : r.GetString(17), r.IsDBNull(18) ? null : r.GetString(18),
+            r.IsDBNull(19) ? null : r.GetString(19), r.IsDBNull(20) ? null : r.GetInt64(20)),
+            ("$ids", JsonSerializer.Serialize(ids)));
         var counts = Query(conn, null, "SELECT category, COUNT(*) FROM warning WHERE status = 'open' GROUP BY category ORDER BY category",
             r => (Category: r.GetString(0), Count: r.GetInt32(1)));
         return new WarningList(items, truncated, counts.Sum(c => c.Count), counts.ToDictionary(c => c.Category, c => c.Count));
+    }
+
+    /// <summary>
+    /// 一覧に出す行の ID。新しい注文から MaxRows 行に達するまで取り、注文の途中では切らない（No.57 の④）。
+    /// モールは注文番号の形で決まり SQL では絞れないので、上限を数える前にここで絞る。
+    /// </summary>
+    private static (List<long> Ids, bool Truncated) PickRows(
+        SqliteConnection conn, List<string> where, List<(string, object?)> args, string mall)
+    {
+        var rows = Query(conn, null,
+            "SELECT w.id, w.order_ref FROM warning w"
+            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
+            + " ORDER BY w.imported_at DESC, w.id DESC",
+            r => (Id: r.GetInt64(0), Ref: r.GetString(1).Trim()), args.ToArray());
+        var ids = new List<long>();
+        var orders = new HashSet<string>();
+        var truncated = false;
+        foreach (var (id, orderRef) in rows)
+        {
+            if (mall.Length > 0 && MallRules.Detect(orderRef) != mall)
+            {
+                continue;
+            }
+            var hasOrder = orderRef.Length > 0 && orderRef != "-"; // 注文番号が無い行は 1 行ずつ
+            if (!(hasOrder && orders.Contains(orderRef)))
+            {
+                if (truncated || ids.Count >= MaxRows)
+                {
+                    truncated = true; // 新しい注文はもう足さず、すでに出す注文の残りだけを拾う
+                    continue;
+                }
+                if (hasOrder)
+                {
+                    orders.Add(orderRef);
+                }
+            }
+            ids.Add(id);
+        }
+        return (ids, truncated);
+    }
+
+    /// <summary>取り込んだ回の成功・警告の件数の合計。日付がどちらも無ければ今日。</summary>
+    public RunSummary Runs(string? from, string? to)
+    {
+        var first = ParseDate(from, "from");
+        var last = ParseDate(to, "to");
+        if (first is null && last is null)
+        {
+            first = last = DateOnly.FromDateTime(_time.GetLocalNow().DateTime);
+        }
+        using var conn = Open();
+        return Query(conn, null,
+            "SELECT COUNT(*), COALESCE(SUM(successes), 0), COALESCE(SUM(warnings), 0) FROM import_run WHERE imported_at >= $from AND imported_at < $to",
+            r => new RunSummary(r.GetInt64(0), r.GetInt64(1), r.GetInt64(2)),
+            ("$from", first?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? ""),
+            ("$to", last is { } day && day < DateOnly.MaxValue ? day.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "~"))[0];
     }
 
     private static DateOnly? ParseDate(string? value, string name)
@@ -369,7 +463,7 @@ public sealed class WarningStore
                 continue;
             }
             var row = Query(conn, tx,
-                "SELECT u.name, w.resolved_at FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by WHERE w.id = $id",
+                "SELECT " + ResolvedByName + ", w.resolved_at FROM warning w LEFT JOIN app_user u ON u.id = w.resolved_by WHERE w.id = $id",
                 r => new AlreadyDone(id, r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)), ("$id", id));
             if (row.Count == 0)
             {
@@ -451,7 +545,7 @@ public sealed class WarningStore
         return Query(conn, null,
             "SELECT e.action, u.name, e.at, e.memo FROM warning_event e LEFT JOIN app_user u ON u.id = e.user_id "
             + "WHERE e.warning_id = $id ORDER BY e.id",
-            r => new EventDto(r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3)),
+            r => new EventDto(r.GetString(0), r.GetString(0) == ActionAuto ? AutoName : r.IsDBNull(1) ? null : r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3)),
             ("$id", warningId));
     }
 

@@ -58,6 +58,7 @@ MALL_HIDDEN = (
     "logiless_order_csv",
     "logiless_tw230",
     "nekopos_warehouse",  # ネコポスの引当倉庫の警告
+    "order_warning_checks",  # 警告一覧の仕入先・入荷予定
     "order_warnings_store",  # 注残の警告一覧に残す
     "notify_chatwork",
     "ship_rules",

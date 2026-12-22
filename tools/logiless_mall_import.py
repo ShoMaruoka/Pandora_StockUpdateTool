@@ -32,6 +32,10 @@ SalesOrderLine-*.csv にして取込フォルダへ置き、CsvBatchProcessor.Co
   取込結果の警告（区分「ネコポス倉庫」）に載せる（2026-12-10 担当者の要望。nekopos_warehouse）
 - 取り込んだ回の警告・エラーの行は、注残の警告一覧の SQLite にも残す（2026-12-11。order_warnings_store。
   docs/注残警告一覧_仕様.md）。担当者が画面で消し込む。残せなくても取込は止めず、取込結果に 1 行足す
+- 一覧には、入荷予定（発注残）に引き当たった明細（区分「入荷予定」。Chatwork には出さない）、「引当」の行の仕入先・
+  当日出荷受付時間・不足数、回ごとの成功と警告の件数も残す（2026-12-22 担当者の要望。order_warning_checks）
+- 一覧の未処理の警告（30 日以内）のうち、欠品の解消・受注の削除などで原因が無くなったものは、自動で済みにする
+  （2026-12-22。取り込む受注が無い回も。人が「戻す」にした警告には触らない。--dry-run では件数をログに出すだけ）
 
 設定（tools/settings.json。exe のときは exe の横の settings.json）。--dry-run 以外では 3 つとも必須:
     LOGILESS_MALL_INPUT_DIR        取込フォルダ。Console の設定の ロジレス_mall の inputPath と同じにする
@@ -148,13 +152,18 @@ def run(
     ship_method=None,
     check_warehouses=None,
     save_warnings=None,
+    find_incoming=None,
+    add_suppliers=None,
+    save_run=None,
 ) -> RunResult:
     """1 回分。fetch_orders(since, until)・read_states(codes)・import_csv(path)・fetch_held(codes) は外から渡す（テストで差し替える）。
     import_csv が None（dry-run）なら置くだけで取り込まない。取込に失敗したら SystemExit。state は書き換える。
     fetch_held(codes) は住所待ちで保留した受注を受注コードで読み直し、{受注コード: 受注} を返す（見つからない受注は入れない）。
     check_warehouses(successes) は、この回で作られた受注のうちネコポスを横浜倉庫・大阪第１倉庫以外に引き当てた明細を、
     取込結果の警告の行にして返す（nekopos_warehouse.check）。
-    save_warnings(rows, csv_name, now) は取込結果の警告の行を注残の警告一覧に残す（order_warnings_store.save）。"""
+    save_warnings(rows, csv_name, now) は取込結果の警告の行を注残の警告一覧に残す（order_warnings_store.save）。
+    find_incoming(successes) は入荷予定に引き当たった明細の行、add_suppliers(rows) は「引当」の行に仕入先などを足した写しを返す
+    （order_warning_checks）。どちらも一覧にだけ使う。save_run(csv_name, now, 成功の数, 警告の数) は回の件数を残す。"""
     from logiless_order_csv import DOCUMENT_STATUS_NAMES, build_rows, encode_csv, write_atomic
     from logiless_tw230 import split_new
 
@@ -210,7 +219,10 @@ def run(
                 raise  # 位置を進めない。次の回が取り直し、行が入った受注は照合で外れる
             result.csv_path = move_to(result.csv_path, archive_dir / "done")
             add_warehouse_warnings(result.sp_report, check_warehouses)
-            store_warnings(result.sp_report, save_warnings, result.csv_path.name, now)
+            add_incoming(result.sp_report, find_incoming)
+            saved = store_warnings(result.sp_report, save_warnings, result.csv_path.name, now, add_suppliers)
+            if saved:  # 一覧に保存できなかったときは、件数も同じ理由で残せない（もう知らせてある）
+                store_run(result.sp_report, save_run, result.csv_path.name, now)
         for code in dict.fromkeys(row["受注コード"] for row in rows):
             placed[code] = {"placed_at": now.strftime(TIME_FORMAT), "notified": False}
 
@@ -244,22 +256,79 @@ def add_warehouse_warnings(report: "SpReport | None", check_warehouses) -> None:
         report.warnings.append(failure_row(exc))
 
 
-def store_warnings(report: "SpReport | None", save_warnings, csv_name: str, now: datetime) -> None:
-    """取込結果の警告の行を、注残の警告一覧に残す（2026-12-11。docs/注残警告一覧_仕様.md）。
-    残せなくても取込は成功しているので止めず、そのことを取込結果に 1 行足す（Chatwork で分かるように）。"""
-    if report is None or save_warnings is None or not report.warnings:
+def add_incoming(report: "SpReport | None", find_incoming) -> None:
+    """入荷予定に引き当たった明細を、一覧にだけ出す行として足す（2026-12-22 担当者の要望）。
+    確かめられなくても取込は成功しているので止めず、そのことを警告にする。"""
+    if report is None or find_incoming is None or not report.successes:
+        return
+    from order_warning_checks import incoming_failure_row
+
+    try:
+        report.list_only.extend(find_incoming(report.successes))
+    except Exception as exc:  # noqa: BLE001 取込のあとなので、どんな失敗でも回は止めない
+        report.warnings.append(incoming_failure_row(exc))
+
+
+def store_warnings(report: "SpReport | None", save_warnings, csv_name: str, now: datetime, add_suppliers=None) -> bool:
+    """取込結果の警告の行と、一覧にだけ出す行を、注残の警告一覧に残す（2026-12-11。docs/注残警告一覧_仕様.md）。
+    残せなくても取込は成功しているので止めず、そのことを取込結果に 1 行足し、False を返す（Chatwork で分かるように）。"""
+    if report is None or save_warnings is None:
+        return True
+    rows = [*report.warnings, *report.list_only]
+    if not rows:
+        return True
+    if add_suppliers is not None:
+        try:
+            rows = add_suppliers(rows)
+        except Exception as exc:  # noqa: BLE001 仕入先は目安なので、読めなければ空のまま保存する
+            report.supplier_error = type(exc).__name__
+    try:
+        save_warnings(rows, csv_name, now)
+    except Exception as exc:  # noqa: BLE001 取込のあとなので、どんな失敗でも回は止めない
+        report.warnings.append(_save_failed_row("注残の警告の一覧に保存できませんでした", exc, "この回の警告は一覧に載りません。"))
+        return False
+    return True
+
+
+def store_run(report: "SpReport | None", save_run, csv_name: str, now: datetime) -> None:
+    """取り込んだ回の成功・警告の件数を残す。警告の数は Chatwork の取込結果と同じ（入荷予定は数えない）。"""
+    if report is None or save_run is None:
         return
     try:
-        save_warnings(list(report.warnings), csv_name, now)
+        save_run(csv_name, now, len(report.successes), len(report.warnings))
     except Exception as exc:  # noqa: BLE001 取込のあとなので、どんな失敗でも回は止めない
-        report.warnings.append({
-            "区分": SAVE_FAILED_CATEGORY,
-            "受注番号": "",
-            "注文番号": "-",
-            "明細番号": "",
-            "WebCD": "",
-            "内容": f"注残の警告の一覧に保存できませんでした（{type(exc).__name__}: {str(exc)[:200]}）。この回の警告は一覧に載りません。",
-        })
+        report.warnings.append(_save_failed_row("取込の件数を保存できませんでした", exc, "この回は画面の成功件数に入りません。"))
+
+
+def resolve_warnings(cursor, db_path: Path, now: datetime, *, dry_run: bool, log) -> None:
+    """原因が解消した警告を自動で済みにする（docs/注残警告一覧_仕様.md「自動の消し込み」）。
+    できなくても取込の結果は変えない。ログに書くだけで、次の回にやり直す。"""
+    from order_warning_checks import KEEP_WATCH, resolved
+    from order_warnings_store import auto_resolve, open_rows
+
+    try:
+        rows = open_rows(db_path, now - KEEP_WATCH)
+        reasons = resolved(cursor, rows, now)
+        if dry_run:
+            log.write(f"自動の消し込み（dry-run なので書かない）: 未処理 {len(rows)} 行のうち {len(reasons)} 行が対象")
+            for row in rows:
+                if row["id"] in reasons:
+                    log.write(f"  ID {row['id']} {row['category']} 受注 {row['order_no'] or '-'} 明細 {row['line_no'] or '-'}: {reasons[row['id']]}")
+        else:
+            log.write(f"自動の消し込み: 未処理 {len(rows)} 行のうち {auto_resolve(db_path, reasons, now)} 行を済みにしました。")
+    except Exception as exc:  # noqa: BLE001 取込は成功しているので、どんな失敗でも回は止めない
+        log.write(f"自動の消し込みができませんでした（{type(exc).__name__}）。次の回にやり直します。")
+
+
+def _save_failed_row(what: str, exc: BaseException, result: str) -> dict:
+    return {
+        "区分": SAVE_FAILED_CATEGORY,
+        "受注番号": "",
+        "注文番号": "-",
+        "明細番号": "",
+        "WebCD": "",
+        "内容": f"{what}（{type(exc).__name__}: {str(exc)[:200]}）。{result}",
+    }
 
 
 def apply_ship_pattern(order: dict, ship_method, result: RunResult) -> dict:
@@ -384,6 +453,8 @@ class SpReport:
 
     successes: list[dict] = field(default_factory=list)  # 受注番号・注文番号・明細数
     warnings: list[dict] = field(default_factory=list)  # 区分・受注番号・注文番号・明細番号・WebCD・内容
+    list_only: list[dict] = field(default_factory=list)  # 注残の警告一覧にだけ出す行（入荷予定）。Chatwork には出さない
+    supplier_error: str = ""  # 仕入先を読めなかった理由。警告は仕入先なしで保存する
 
 
 def parse_sp_results(output: str) -> SpReport:
@@ -758,6 +829,7 @@ def _main(args: list[str], log) -> int:
             log.write(f"住所待ちの保留に足しました: {', '.join(retry)}")
         import_csv = None
         save_warnings = None
+        save_run = None
         if dry_run:
             input_dir = OUTPUT_DIR / "preview" / f"{now:%Y%m%d_%H%M%S}"
         else:
@@ -765,15 +837,17 @@ def _main(args: list[str], log) -> int:
             chatwork_config()  # 通知先が無いまま取り込むと「手で受注を作って」が届かないので、先に止める
             import_csv = console_importer(exe, console_config, log, workdir)
             warnings_db, list_url = warning_settings()
-            from order_warnings_store import save as save_order_warnings
+            from order_warnings_store import save as save_order_warnings, save_run as save_import_run
 
             save_warnings = lambda rows, csv_name, at: save_order_warnings(warnings_db, rows, csv_name, at)  # noqa: E731
+            save_run = lambda csv_name, at, ok, ng: save_import_run(warnings_db, csv_name, at, ok, ng)  # noqa: E731
             prune_archive(ARCHIVE_DIR, now)
 
         from logiless_api import api_get, load_store, refresh_access_token
         from logiless_orders import fetch_orders, fetch_orders_by_code
         from logiless_tw230 import read_states
         from nekopos_warehouse import check as nekopos_check
+        from order_warning_checks import add_suppliers, incoming
         from ship_source import connect
         from wholesale_stock import load_config, redact
 
@@ -800,7 +874,11 @@ def _main(args: list[str], log) -> int:
             ship_method=amazon_ship_method(),
             check_warehouses=lambda successes: nekopos_check(cursor, successes),
             save_warnings=save_warnings,
+            find_incoming=lambda successes: incoming(cursor, successes),
+            add_suppliers=lambda rows: add_suppliers(cursor, rows),
+            save_run=save_run,
         )
+        resolve_warnings(cursor, warning_settings()[0], now, dry_run=dry_run, log=log)
     except (Exception, SystemExit) as exc:
         result = RunResult(status="failed", reason=_public_reason(exc))
         if not isinstance(exc, SystemExit):
@@ -854,11 +932,14 @@ def _summary(result: RunResult) -> str:
     placed = f"CSV {result.csv_path}（{result.rows} 行）" if result.csv_path else "新しい受注なし（CSV は置かない）"
     interrupted = f" 途中で止まった前の回の CSV を外しました: {', '.join(result.interrupted)}" if result.interrupted else ""
     released = f" 住所が入ったので取り込む: {', '.join(result.released)}" if result.released else ""
+    report = result.sp_report
+    incoming = f" 入荷予定 {len(report.list_only)} 行を一覧に足しました。" if report and report.list_only else ""
+    supplier = f" 仕入先を読めませんでした: {report.supplier_error}" if report and report.supplier_error else ""
     return (
         f"登録 {span} / 取得 {result.fetched} 件 / 新規 {result.new} 件 / 基幹にあり {result.exists} 件 / "
         f"CSV にできない {len(result.skipped)} 件 / 2時間たっても基幹に無い {len(result.missing)} 件 / "
         f"住所待ちで保留 {result.waiting} 件 / Amazon メール便（ネコポス） {len(result.mail)} 件 / "
-        f"Amazon 配送パターン読めず {len(result.ship_failed)} 件。{placed}{released}{interrupted}"
+        f"Amazon 配送パターン読めず {len(result.ship_failed)} 件。{placed}{released}{interrupted}{incoming}{supplier}"
     )
 
 

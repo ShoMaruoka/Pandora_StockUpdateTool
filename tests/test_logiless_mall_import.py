@@ -799,6 +799,113 @@ class SpReportTest(unittest.TestCase):
         self.run_with_save(lambda *a: saved.append(a), import_csv=None)  # dry-run
         self.assertEqual(saved, [])
 
+    def run_with_list(self, output=CONSOLE_SAMPLE, **hooks):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "in").mkdir()
+            return run(
+                now=NOW, since=datetime(2026, 12, 3, 12, 0), until=datetime(2026, 12, 3, 12, 14), input_dir=base / "in",
+                fetch_orders=lambda s, u: [sample_order(code="new-1")], read_states=lambda codes: {}, state={},
+                import_csv=lambda path: parse_sp_results(output), archive_dir=base / "archive", **hooks,
+            )
+
+    INCOMING = {"区分": "入荷予定", "受注番号": "200885820", "注文番号": "x", "明細番号": "1", "WebCD": "1", "内容": "入荷予定（発注残）に 2 個"}
+
+    def test_incoming_goes_to_the_list_but_not_to_chatwork(self) -> None:
+        # 入荷予定に引き当たった明細は一覧にだけ出す（2026-12-22 決定）
+        saved, counts = [], []
+        result = self.run_with_list(
+            save_warnings=lambda rows, name, at: saved.extend(rows), find_incoming=lambda successes: [self.INCOMING],
+            save_run=lambda *a: counts.append(a),
+        )
+        self.assertEqual([row["区分"] for row in saved], ["引当", "依頼主追記なし", "受注未作成", "入荷予定"])
+        self.assertEqual(counts, [(result.csv_path.name, NOW, 2, 3)])  # 入荷予定は数えない
+        notice = build_import_report(result, "http://server/")
+        self.assertIn("警告・エラー 3 件", notice["message"])
+        self.assertNotIn("入荷予定", notice["message"] + notice["csv"].decode("utf-8-sig"))
+
+    def test_incoming_is_saved_even_without_warnings(self) -> None:
+        saved, counts = [], []
+        result = self.run_with_list(
+            "成功,200885820,503-1,1\n", save_warnings=lambda rows, name, at: saved.extend(rows),
+            find_incoming=lambda successes: [self.INCOMING], save_run=lambda *a: counts.append(a[2:]),
+        )
+        self.assertEqual(saved, [self.INCOMING])
+        self.assertEqual(counts, [(1, 0)])
+        self.assertEqual(result.sp_report.warnings, [])
+
+    def test_run_is_counted_without_any_rows_to_save(self) -> None:
+        counts = []
+        self.run_with_list("成功,200885820,503-1,1\n", save_warnings=lambda *a: self.fail("保存する行は無い"),
+                           save_run=lambda *a: counts.append(a[2:]))
+        self.assertEqual(counts, [(1, 0)])
+
+    def test_incoming_failure_is_reported(self) -> None:
+        def broken(successes):
+            raise RuntimeError("接続が切れました")
+
+        result = self.run_with_list(find_incoming=broken)
+        self.assertEqual(result.status, "ok")
+        self.assertIn("入荷予定の引当を確かめられませんでした", build_import_report(result)["message"])
+
+    def test_suppliers_are_added_only_to_the_saved_rows(self) -> None:
+        saved = []
+        result = self.run_with_list(
+            save_warnings=lambda rows, name, at: saved.extend(rows),
+            add_suppliers=lambda rows: [{**row, "仕入先名": "見本商事"} for row in rows],
+        )
+        self.assertEqual(saved[0]["仕入先名"], "見本商事")
+        self.assertNotIn("仕入先名", result.sp_report.warnings[0])
+
+    def test_supplier_failure_still_saves_the_warnings(self) -> None:
+        def broken(rows):
+            raise RuntimeError("x")
+
+        saved = []
+        result = self.run_with_list(save_warnings=lambda rows, name, at: saved.extend(rows), add_suppliers=broken)
+        self.assertEqual(len(saved), 3)
+        self.assertEqual(result.sp_report.supplier_error, "RuntimeError")
+        self.assertEqual(len(result.sp_report.warnings), 3)
+
+    def test_count_failure_is_reported_once(self) -> None:
+        def broken(*args):
+            raise OSError("database is locked")
+
+        result = self.run_with_list(save_run=broken)
+        self.assertEqual(result.sp_report.warnings[-1]["区分"], "一覧保存")
+        self.assertIn("取込の件数", result.sp_report.warnings[-1]["内容"])
+        both = self.run_with_list(save_warnings=broken, save_run=broken)
+        self.assertEqual(sum(row["区分"] == "一覧保存" for row in both.sp_report.warnings), 1)
+
+    def test_auto_resolve_marks_rows_and_dry_run_only_logs(self) -> None:
+        import sqlite3
+        from contextlib import closing
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import order_warnings_store
+        from logiless_mall_import import resolve_warnings
+
+        lines = []
+        log = SimpleNamespace(write=lines.append)
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "w.db"
+            order_warnings_store.save(db, parse_sp_results(CONSOLE_SAMPLE).warnings, "a.csv", NOW)
+
+            def count() -> int:
+                with closing(sqlite3.connect(db)) as conn:
+                    return conn.execute("SELECT COUNT(*) FROM warning WHERE status = 'done'").fetchone()[0]
+
+            with mock.patch("order_warning_checks.resolved", return_value={1: "欠品が解消しました"}):
+                resolve_warnings(None, db, NOW, dry_run=True, log=log)
+                self.assertEqual(count(), 0)
+                self.assertIn("3 行のうち 1 行", lines[0])
+                resolve_warnings(None, db, NOW, dry_run=False, log=log)
+                self.assertEqual(count(), 1)
+            with mock.patch("order_warning_checks.resolved", side_effect=RuntimeError("接続が切れました")):
+                resolve_warnings(None, db, NOW, dry_run=False, log=log)  # 例外を外に出さない
+            self.assertIn("次の回にやり直します", lines[-1])
+
     def test_store_warnings_without_a_saver_does_nothing(self) -> None:
         report = parse_sp_results(CONSOLE_SAMPLE)
         store_warnings(report, None, "a.csv", NOW)

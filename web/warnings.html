@@ -39,13 +39,18 @@ input,select{font:inherit;border:1px solid #b9cdd5;border-radius:7px;padding:7px
 .scroll{overflow-x:auto;max-width:100%}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th{text-align:left;background:#254b60;color:white;padding:10px 8px;white-space:nowrap;position:sticky;top:0}
-td{padding:9px 8px;border-bottom:1px solid #e6ecef;vertical-align:top}tbody tr:nth-child(even){background:#f7fafb}
+td{padding:9px 8px;border-bottom:1px solid #e6ecef;vertical-align:top}#userTable tbody tr:nth-child(even){background:#f7fafb}
+tr.order td{background:#e6eef2;border-top:2px solid #b9cdd5;font-size:13px;vertical-align:middle}tr.order.selected td{background:#d5ece7}
+.runs{margin:0 0 12px;font-weight:700;color:#36586b}
+.totals{margin:6px 0 0;padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px}.totals b{color:#b62338}
+td.source{min-width:190px;max-width:280px}td.source span{display:block}
+.order-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px}.order-head strong{color:var(--navy);font-size:14px}
 td.nowrap{white-space:nowrap}td.content{min-width:260px;max-width:460px}td.memo{min-width:140px;max-width:220px;overflow-wrap:anywhere}
 tr.done{color:#6b7a82}tr.done td.content{text-decoration:none}
 tr.selected{background:#e8f6f3!important}
 tr.history td{background:#f8fafb;font-size:12px}
 .tag{display:inline-block;border-radius:5px;font-weight:700;padding:3px 8px;white-space:nowrap;font-size:12px;background:#eef3f6;color:#355466}
-.c-引当{background:#ffecae;color:#814600}.c-受注未作成{background:#b9253c;color:white}.c-ネコポス倉庫{background:#dbe9ff;color:#1d4c8f}.c-一覧保存{background:#fde4e6;color:#a42339}
+.c-引当{background:#ffecae;color:#814600}.c-受注未作成{background:#b9253c;color:white}.c-ネコポス倉庫{background:#dbe9ff;color:#1d4c8f}.c-入荷予定{background:#e3f1dc;color:#2f6420}.c-一覧保存{background:#fde4e6;color:#a42339}
 .st-open{background:#fff0ca;color:#814600}.st-done{background:#dff3e7;color:#17663b}
 dialog{border:1px solid var(--line);border-radius:14px;padding:20px 22px;max-width:520px;width:calc(100% - 32px)}dialog::backdrop{background:#0d1f2d66}
 dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
@@ -73,17 +78,21 @@ dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-item
 </header>
 <div id="banner" class="banner" role="alert" hidden></div>
 
+<p id="runs" class="runs" aria-live="polite"></p>
 <div class="cards" id="cards" aria-live="polite"></div>
 
 <section class="panel">
 <div class="filters">
+<label>まとめ方 <select id="view"><option value="order" selected>注文番号ごと</option><option value="supplier">仕入先ごと（発注の目安）</option></select></label>
 <label>表示 <select id="status"><option value="open" selected>未処理</option><option value="done">済み</option><option value="all">すべて</option></select></label>
+<label>モール <select id="mall"><option value="">すべて</option></select></label>
 <label>区分 <select id="category"><option value="">すべて</option></select></label>
 <label>取込日 <input id="from" type="date" aria-label="取込日の始め"> 〜 <input id="to" type="date" aria-label="取込日の終わり"></label>
 <label>検索 <input id="q" type="search" placeholder="受注番号・注文番号・WebCD"></label>
 <button id="reload" class="secondary">再読み込み</button>
 <span id="listInfo" class="muted"></span>
 </div>
+<p id="viewNote" class="muted" hidden>未処理の「引当」だけを仕入先でまとめています。不足数は取込時の数です。販売管理で欠品が解消した分は、次の注残取込で自動で済みになり、ここから消えます。</p>
 <div class="bulk">
 <span id="selectedInfo" class="muted">0 行を選択</span>
 <label>メモ（任意） <input id="memo" type="text" maxlength="200" placeholder="例: 販売管理で引当を直した"></label>
@@ -92,12 +101,13 @@ dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-item
 <button id="clearSelection" class="secondary" disabled>選択を外す</button>
 </div>
 <p class="muted rms-note">楽天の受注は、メモを書いて済みにすると、このメモを RMS のひとことメモの後ろに書き足します（5 分ほどで反映）。</p>
+<p class="muted">欠品の解消や受注の削除などで原因が無くなった警告は、注残取込が自動で済みにします（処理者は「自動」）。「戻す」にした警告は、自動では済みにしません。</p>
 <p id="actionMsg" class="msg" role="status" aria-live="polite" hidden></p>
 </section>
 
 <section class="panel">
 <div class="scroll"><table>
-<thead><tr><th><input type="checkbox" id="checkAll" aria-label="表示している行をすべて選ぶ"></th><th>取込日時</th><th>区分</th><th>受注番号</th><th>注文番号</th><th>明細</th><th>WebCD</th><th>内容</th><th>状態</th><th>処理者</th><th>処理日時</th><th>メモ</th><th>RMS</th><th>操作</th></tr></thead>
+<thead><tr><th><input type="checkbox" id="checkAll" aria-label="表示している行をすべて選ぶ"></th><th>取込日時</th><th>区分</th><th>明細</th><th>WebCD</th><th id="sourceHead">仕入先</th><th>内容</th><th>状態</th><th>処理者</th><th>処理日時</th><th>メモ</th><th>RMS</th><th>操作</th></tr></thead>
 <tbody id="body"></tbody>
 </table></div>
 <p id="emptyMsg" class="muted" hidden>表示する警告はありません。</p>
@@ -124,8 +134,15 @@ dialog h2{margin-bottom:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-item
 "use strict";
 const API = "api";
 const USER_KEY = "orderWarnings.userId";
-const CATEGORIES = ["引当", "受注未作成", "ネコポス倉庫", "送付先文字数超過", "依頼主追記なし", "廃盤", "出荷単位数", "一覧保存"];
-const ACTION_NAMES = {resolve: "済みにした", reopen: "戻した"};
+const CATEGORIES = ["引当", "入荷予定", "受注未作成", "ネコポス倉庫", "送付先文字数超過", "依頼主追記なし", "廃盤", "出荷単位数", "一覧保存"];
+// モールの値は API（server/OrderWarnings.Api/MallRules.cs）と同じにする
+const MALLS = {
+  rakuten_pandora: "楽天 パンドラ", rakuten_plus: "楽天 パンドラ＋", rakuten_lifeplaza: "楽天 ライフプラザ",
+  yahoo: "Yahoo", amazon: "Amazon", mercari: "メルカリ", other: "その他",
+};
+const COLUMNS = 13;
+const MAX_IDS = 500; // 一度に済みにする・戻すことができる行の数（API の上限）
+const ACTION_NAMES = {resolve: "済みにした", reopen: "戻した", auto: "済みにした"};
 const el = id => document.getElementById(id);
 const state = {user: null, items: [], selected: new Set(), openHistory: new Set()};
 
@@ -234,15 +251,33 @@ function handleUserError(e) {
 
 function query() {
   const params = new URLSearchParams();
-  params.set("status", el("status").value);
-  for (const name of ["category", "q", "from", "to"]) {
+  const bySupplier = el("view").value === "supplier"; // 発注の目安なので、未処理の「引当」だけを見る
+  params.set("status", bySupplier ? "open" : el("status").value);
+  if (bySupplier) params.set("category", "引当");
+  for (const name of ["mall", ...(bySupplier ? [] : ["category"]), "q", "from", "to"]) {
     const value = el(name).value.trim();
     if (value) params.set(name, value);
   }
   return "?" + params.toString();
 }
 
+/** 取込の件数（成功・警告）。取込日で絞っていればその期間、無ければ今日。ほかの絞り込みでは変えない。 */
+async function loadRuns() {
+  const from = el("from").value, to = el("to").value;
+  const params = new URLSearchParams();
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  const span = !from && !to ? "今日の取込" : from === to ? from + " の取込" : (from || "始め") + " 〜 " + (to || "今日") + " の取込";
+  try {
+    const sum = await api("/runs?" + params.toString());
+    el("runs").textContent = span + ": 成功 " + sum.successes + " 件／警告・エラー " + sum.warnings + " 件（" + sum.runs + " 回）";
+  } catch (e) {
+    el("runs").textContent = span + ": 件数を読めません。";
+  }
+}
+
 async function loadWarnings() {
+  loadRuns();
   let list;
   try {
     list = await api("/warnings" + query());
@@ -257,7 +292,8 @@ async function loadWarnings() {
   renderCards(list);
   renderCategories(list.openByCategory);
   renderRows();
-  el("listInfo").textContent = list.items.length + " 行" + (list.truncated ? "（多いので新しい " + list.items.length + " 行だけ表示。絞り込んでください）" : "");
+  el("listInfo").textContent = groupByOrder(list.items).length + " 注文・" + list.items.length + " 行" + (list.truncated
+    ? "（多いので新しい " + list.items.length + " 行だけ表示。" + (el("view").value === "supplier" ? "不足数の合計は足りません。" : "") + "絞り込んでください）" : "");
 }
 
 function renderCards(list) {
@@ -295,60 +331,180 @@ function rmsText(w) {
   return name + (w.rmsReason ? "（" + w.rmsReason + "）" : "");
 }
 
+/** 注文番号ごとに束ねる。並びは注文のいちばん新しい取込の順（API の順）、明細は明細番号の順。注文番号が無い行は 1 行ずつ。 */
+function groupByOrder(items) {
+  const groups = new Map();
+  for (const w of items) {
+    const ref = (w.orderRef || "").trim();
+    const hasRef = ref !== "" && ref !== "-";
+    const key = hasRef ? "r" + ref : "i" + w.id;
+    if (!groups.has(key)) groups.set(key, {orderRef: hasRef ? ref : "", mall: w.mall, orderNos: [], items: []});
+    const group = groups.get(key);
+    group.items.push(w);
+    if (w.orderNo && !group.orderNos.includes(w.orderNo)) group.orderNos.push(w.orderNo);
+  }
+  const line = w => (/^[0-9]+$/.test(w.lineNo || "") ? Number(w.lineNo) : Infinity);
+  for (const group of groups.values()) {
+    group.items.sort((a, b) => (line(a) === line(b) ? a.id - b.id : line(a) < line(b) ? -1 : 1));
+  }
+  return [...groups.values()];
+}
+
+/** 仕入先ごとに束ね、WebCD ごとの不足数を合計する。仕入先名の順で、仕入先が分からない行は最後。 */
+function groupBySupplier(items) {
+  const groups = new Map();
+  for (const w of items) {
+    const key = w.supplierCd || "";
+    if (!groups.has(key)) groups.set(key, {name: "", cutoff: "", orders: 0, totals: [], items: []});
+    const group = groups.get(key);
+    if (key && !group.items.length) { // 仕入先の名前と受付時間は、いちばん新しい取込のもの
+      group.name = w.supplierName || "仕入先CD " + key;
+      group.cutoff = w.cutoff || "";
+    }
+    group.items.push(w);
+  }
+  for (const group of groups.values()) {
+    group.orders = groupByOrder(group.items).length;
+    const totals = new Map();
+    for (const w of group.items) {
+      const code = w.webcd || "-";
+      const total = totals.get(code) || {webcd: code, shortage: 0, unknown: 0};
+      if (w.shortage === null || w.shortage === undefined) total.unknown += 1; else total.shortage += w.shortage;
+      totals.set(code, total);
+    }
+    group.totals = [...totals.values()];
+  }
+  return [...groups.values()].sort((a, b) => (!a.name || !b.name ? (a.name ? -1 : b.name ? 1 : 0) : a.name.localeCompare(b.name, "ja")));
+}
+
+function pickBox(items, label) {
+  const box = document.createElement("input");
+  const picked = items.filter(w => state.selected.has(w.id)).length;
+  box.type = "checkbox";
+  box.checked = picked === items.length;
+  box.indeterminate = picked > 0 && picked < items.length;
+  box.setAttribute("aria-label", label);
+  box.addEventListener("change", () => {
+    for (const w of items) if (box.checked) state.selected.add(w.id); else state.selected.delete(w.id);
+    renderRows();
+  });
+  return box;
+}
+
+function renderOrder(group) {
+  const row = document.createElement("tr");
+  const all = group.items.every(w => state.selected.has(w.id));
+  row.className = "order" + (all ? " selected" : "");
+  td(row, "").append(pickBox(group.items, "この注文の表示中の明細をすべて選ぶ: " + (group.orderRef || "注文番号なし")));
+  const cell = td(row, "");
+  cell.colSpan = COLUMNS - 1;
+  const head = document.createElement("div");
+  head.className = "order-head";
+  const add = (name, text) => {
+    const node = document.createElement(name);
+    node.textContent = text;
+    head.append(node);
+  };
+  head.append(tag(MALLS[group.mall] || group.mall || MALLS.other, ""));
+  add("strong", group.orderRef || "注文番号なし");
+  add("span", "受注番号 " + (group.orderNos.join("、") || "なし"));
+  add("span", "警告 " + group.items.length + " 件");
+  cell.append(head);
+  return row;
+}
+
+function renderSupplier(group) {
+  const row = document.createElement("tr");
+  row.className = "order" + (group.items.every(w => state.selected.has(w.id)) ? " selected" : "");
+  const name = group.name || "仕入先なし";
+  td(row, "").append(pickBox(group.items, "この仕入先の表示中の明細をすべて選ぶ: " + name));
+  const cell = td(row, "");
+  cell.colSpan = COLUMNS - 1;
+  const head = document.createElement("div");
+  head.className = "order-head";
+  const add = (tagName, text) => {
+    const node = document.createElement(tagName);
+    node.textContent = text;
+    head.append(node);
+  };
+  add("strong", name);
+  if (group.name) add("span", group.cutoff ? "当日出荷受付 " + group.cutoff : "受付時間なし");
+  add("span", group.orders + " 注文・" + group.items.length + " 明細");
+  const list = document.createElement("ul");
+  list.className = "totals";
+  for (const total of group.totals) {
+    const item = document.createElement("li");
+    const count = document.createElement("b");
+    count.textContent = total.unknown && !total.shortage ? "数は不明" : total.shortage + " 個" + (total.unknown ? "＋不明 " + total.unknown + " 明細" : "");
+    item.append("WebCD " + total.webcd + " 不足 ", count);
+    list.append(item);
+  }
+  cell.append(head, list);
+  return row;
+}
+
 function renderRows() {
   const body = el("body");
   body.replaceChildren();
-  for (const w of state.items) {
-    const row = document.createElement("tr");
-    row.className = (w.status === "done" ? "done" : "") + (state.selected.has(w.id) ? " selected" : "");
-    const pick = document.createElement("td");
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.checked = state.selected.has(w.id);
-    box.setAttribute("aria-label", "選ぶ: " + (w.orderNo || w.orderRef));
-    box.addEventListener("change", () => { toggle(w.id, box.checked); });
-    pick.append(box);
-    row.append(pick);
-    td(row, w.importedAt, "nowrap");
-    td(row, "").append(tag(w.category, "c-" + w.category));
-    td(row, w.orderNo || "-", "nowrap");
-    td(row, w.orderRef || "-", "nowrap");
-    td(row, w.lineNo || "-", "nowrap");
-    td(row, w.webcd || "-", "nowrap");
-    td(row, w.content, "content");
-    td(row, "").append(tag(w.status === "done" ? "済み" : "未処理", "st-" + w.status));
-    td(row, w.resolvedBy || "", "nowrap");
-    td(row, w.resolvedAt || "", "nowrap");
-    td(row, w.memo || "", "memo");
-    td(row, rmsText(w), "memo");
-    const ops = td(row, "", "nowrap");
-    if (w.orderNo) {
-      const same = document.createElement("button");
-      same.className = "link";
-      same.textContent = "同じ受注を選ぶ";
-      same.addEventListener("click", () => selectOrder(w.orderNo));
-      ops.append(same);
+  if (el("view").value === "supplier") {
+    for (const group of groupBySupplier(state.items)) {
+      body.append(renderSupplier(group));
+      for (const w of group.items) renderDetail(body, null, w);
     }
-    const history = document.createElement("button");
-    history.className = "link";
-    history.textContent = state.openHistory.has(w.id) ? "履歴を閉じる" : "履歴";
-    history.setAttribute("aria-expanded", String(state.openHistory.has(w.id)));
-    history.addEventListener("click", () => toggleHistory(w.id));
-    ops.append(history);
-    body.append(row);
-    if (state.openHistory.has(w.id)) {
-      const extra = document.createElement("tr");
-      extra.className = "history";
-      const cell = document.createElement("td");
-      cell.colSpan = 14;
-      cell.textContent = "読み込んでいます…";
-      extra.append(cell);
-      body.append(extra);
-      fillHistory(w.id, cell);
-    }
+  } else for (const group of groupByOrder(state.items)) {
+    body.append(renderOrder(group));
+    for (const w of group.items) renderDetail(body, group, w);
   }
   el("emptyMsg").hidden = state.items.length > 0;
   updateSelection();
+}
+
+/** 注文番号ごとの表示では仕入先、仕入先ごとの表示では注文を出す。数量は取込時の数。 */
+function renderSource(cell, group, w) {
+  const lines = group
+    ? (w.supplierCd ? [w.supplierName || "仕入先CD " + w.supplierCd, w.cutoff ? "受付 " + w.cutoff : "受付時間なし"] : [])
+    : [(MALLS[w.mall] || MALLS.other) + " " + (w.orderRef || "-"), "受注番号 " + (w.orderNo || "なし")];
+  if (w.shortage !== null && w.shortage !== undefined) lines.push((w.category === "入荷予定" ? "数量 " : "不足 ") + w.shortage + " 個");
+  for (const text of lines) {
+    const line = document.createElement("span");
+    line.textContent = text;
+    cell.append(line);
+  }
+}
+
+function renderDetail(body, group, w) {
+  const row = document.createElement("tr");
+  row.className = (w.status === "done" ? "done" : "") + (state.selected.has(w.id) ? " selected" : "");
+  td(row, "").append(pickBox([w], "明細を選ぶ: " + [w.category, w.lineNo, w.webcd].filter(Boolean).join(" ")));
+  td(row, w.importedAt, "nowrap");
+  td(row, "").append(tag(w.category, "c-" + w.category));
+  // 1 つの注文に受注番号が 2 つ以上あるときだけ、どの受注の明細かを添える
+  td(row, (group && group.orderNos.length > 1 && w.orderNo ? "受注 " + w.orderNo + " の " : "") + (w.lineNo || "-"), "nowrap");
+  td(row, w.webcd || "-", "nowrap");
+  renderSource(td(row, "", "source"), group, w);
+  td(row, w.content, "content");
+  td(row, "").append(tag(w.status === "done" ? "済み" : "未処理", "st-" + w.status));
+  td(row, w.resolvedBy || "", "nowrap");
+  td(row, w.resolvedAt || "", "nowrap");
+  td(row, w.memo || "", "memo");
+  td(row, rmsText(w), "memo");
+  const history = document.createElement("button");
+  history.className = "link";
+  history.textContent = state.openHistory.has(w.id) ? "履歴を閉じる" : "履歴";
+  history.setAttribute("aria-expanded", String(state.openHistory.has(w.id)));
+  history.addEventListener("click", () => toggleHistory(w.id));
+  td(row, "", "nowrap").append(history);
+  body.append(row);
+  if (state.openHistory.has(w.id)) {
+    const extra = document.createElement("tr");
+    extra.className = "history";
+    const cell = document.createElement("td");
+    cell.colSpan = COLUMNS;
+    cell.textContent = "読み込んでいます…";
+    extra.append(cell);
+    body.append(extra);
+    fillHistory(w.id, cell);
+  }
 }
 
 async function fillHistory(id, cell) {
@@ -363,24 +519,17 @@ async function fillHistory(id, cell) {
   }
 }
 
-function toggle(id, on) {
-  if (on) state.selected.add(id); else state.selected.delete(id);
-  renderRows();
-}
 function toggleHistory(id) {
   if (state.openHistory.has(id)) state.openHistory.delete(id); else state.openHistory.add(id);
   renderRows();
 }
-function selectOrder(orderNo) {
-  for (const w of state.items) if (w.orderNo === orderNo) state.selected.add(w.id);
-  renderRows();
-}
 function updateSelection() {
   const count = state.selected.size;
-  el("selectedInfo").textContent = count + " 行を選択";
+  const tooMany = count > MAX_IDS;
+  el("selectedInfo").textContent = count + " 行を選択" + (tooMany ? "（一度に処理できるのは " + MAX_IDS + " 行までです。選ぶ行を減らしてください）" : "");
   const chosen = state.items.filter(w => state.selected.has(w.id));
-  el("resolve").disabled = !state.user || !chosen.some(w => w.status === "open");
-  el("reopen").disabled = !state.user || !chosen.some(w => w.status === "done");
+  el("resolve").disabled = !state.user || tooMany || !chosen.some(w => w.status === "open");
+  el("reopen").disabled = !state.user || tooMany || !chosen.some(w => w.status === "done");
   el("clearSelection").disabled = count === 0;
   const all = el("checkAll");
   all.checked = state.items.length > 0 && state.items.every(w => state.selected.has(w.id));
@@ -431,7 +580,15 @@ el("reopen").addEventListener("click", async () => {
   await loadWarnings();
 });
 
-for (const id of ["status", "category", "from", "to"]) el(id).addEventListener("change", () => { state.selected.clear(); loadWarnings(); });
+for (const id of ["status", "mall", "category", "from", "to"]) el(id).addEventListener("change", () => { state.selected.clear(); loadWarnings(); });
+el("view").addEventListener("change", () => {
+  const bySupplier = el("view").value === "supplier";
+  for (const id of ["status", "category"]) el(id).disabled = bySupplier;
+  el("viewNote").hidden = !bySupplier;
+  el("sourceHead").textContent = bySupplier ? "注文" : "仕入先";
+  state.selected.clear();
+  loadWarnings();
+});
 let searchTimer = 0;
 el("q").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadWarnings, 300); });
 el("reload").addEventListener("click", loadWarnings);
@@ -496,6 +653,8 @@ el("addUser").addEventListener("click", async () => {
 el("adminClose").addEventListener("click", () => el("adminDialog").close());
 
 // ---- 開始 ----
+
+for (const [value, name] of Object.entries(MALLS)) el("mall").append(new Option(name, value));
 
 (async () => {
   await chooseUser(false);

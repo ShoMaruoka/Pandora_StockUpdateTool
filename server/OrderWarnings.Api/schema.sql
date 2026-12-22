@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS warning (
     resolved_by INTEGER REFERENCES app_user (id),
     resolved_at TEXT,
     memo TEXT,
+    -- 発注の目安（No.57）。前の版の DB には、開いたときに足す（ALTER TABLE）
+    supplier_cd TEXT,
+    supplier_name TEXT,
+    cutoff TEXT,
+    shortage INTEGER,
     UNIQUE (csv_name, category, order_no, order_ref, line_no, webcd, content)
 );
 CREATE INDEX IF NOT EXISTS ix_warning_status ON warning (status, imported_at);
@@ -50,3 +55,11 @@ CREATE TABLE IF NOT EXISTS rms_memo (
 );
 CREATE INDEX IF NOT EXISTS ix_rms_memo_status ON rms_memo (status, id);
 CREATE INDEX IF NOT EXISTS ix_rms_memo_order ON rms_memo (order_ref);
+-- 取り込んだ回ごとの件数（No.57）。warnings は Chatwork の取込結果の「警告・エラー」と同じ数（入荷予定は入れない）
+CREATE TABLE IF NOT EXISTS import_run (
+    csv_name TEXT PRIMARY KEY,
+    imported_at TEXT NOT NULL,
+    successes INTEGER NOT NULL,
+    warnings INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_import_run_at ON import_run (imported_at);

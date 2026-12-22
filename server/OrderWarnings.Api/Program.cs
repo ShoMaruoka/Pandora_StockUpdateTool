@@ -102,8 +102,9 @@ app.MapPost("/users/{id:long}/disable", (WarningStore s, long id, ActorRequest b
 app.MapPost("/users/{id:long}/enable", (WarningStore s, long id, ActorRequest body) => s.SetActive(body.ActorId, id, true));
 app.MapPost("/users/{id:long}/admin", (WarningStore s, long id, AdminRequest body) => s.SetAdmin(body.ActorId, id, body.On));
 
-app.MapGet("/warnings", (WarningStore s, string? status, string? category, string? q, string? from, string? to) =>
-    s.ListWarnings(status, category, q, from, to));
+app.MapGet("/warnings", (WarningStore s, string? status, string? category, string? q, string? from, string? to, string? mall) =>
+    s.ListWarnings(status, category, q, from, to, mall));
+app.MapGet("/runs", (WarningStore s, string? from, string? to) => s.Runs(from, to));
 app.MapPost("/warnings/resolve", (WarningStore s, ResolveRequest body) => s.Resolve(body.Ids, body.UserId, body.Memo));
 app.MapPost("/warnings/reopen", (WarningStore s, ReopenRequest body) => s.Reopen(body.Ids, body.UserId));
 app.MapGet("/warnings/{id:long}/events", (WarningStore s, long id) => s.Events(id));

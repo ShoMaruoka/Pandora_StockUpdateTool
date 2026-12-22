@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from order_warnings_store import KEEP_DONE, SCHEMA, purge, save  # noqa: E402
+from order_warnings_store import ADDED_COLUMNS, KEEP_DONE, SCHEMA, auto_resolve, connect, open_rows, purge, save, save_run  # noqa: E402
 
 NOW = datetime(2026, 12, 11, 9, 32, 0)
 ROWS = [
@@ -89,6 +89,74 @@ class StoreTest(unittest.TestCase):
             purge(conn, NOW)
             conn.commit()
         self.assertEqual(self.query("SELECT COUNT(*) FROM warning")[0][0], 2)
+
+    def test_supplier_and_shortage_are_saved(self) -> None:
+        extra = {"仕入先CD": "123", "仕入先名": "見本商事", "受付時間": "12：00　翌営業日", "不足数": 2}
+        save(self.db, [{**ROWS[0], **extra}, ROWS[1]], "a.csv", NOW)
+        self.assertEqual(
+            self.query("SELECT supplier_cd, supplier_name, cutoff, shortage FROM warning ORDER BY id"),
+            [("123", "見本商事", "12：00　翌営業日", 2), (None, None, None, None)],
+        )
+
+    def test_columns_added_to_existing_database(self) -> None:
+        """No.51 までの DB を開くと、列と import_run が足され、行・ユーザー・履歴・送る待ちはそのまま（No.57）。"""
+        old = SCHEMA[: SCHEMA.index("-- 取り込んだ回ごとの件数")]
+        start = old.index("    -- 発注の目安")
+        old = old[:start] + old[old.index("    UNIQUE (csv_name"):]
+        self.assertNotIn("supplier", old)
+        self.db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(old)
+            conn.execute("INSERT INTO app_user (name, created_at) VALUES ('見本', 'x')")
+            conn.execute("INSERT INTO warning (imported_at, csv_name, category) VALUES ('2026-12-11 09:00:00', 'a.csv', '引当')")
+            conn.execute("INSERT INTO warning_event (warning_id, action, user_id, at) VALUES (1, 'resolve', 1, 'x')")
+            conn.execute("INSERT INTO rms_memo (order_ref, memo, created_at) VALUES ('x', 'm', 'x')")
+            conn.commit()
+        save_run(self.db, "b.csv", NOW, 3, 1)
+        connect(self.db).close()  # 2 回目は何もしない
+        columns = [row[1] for row in self.query("PRAGMA table_info(warning)")]
+        self.assertEqual(columns[-4:], [name for name, _ in ADDED_COLUMNS])
+        self.assertEqual(self.query("SELECT category, shortage FROM warning"), [("引当", None)])
+        for table in ("app_user", "warning_event", "rms_memo", "import_run"):
+            self.assertEqual(self.query(f"SELECT COUNT(*) FROM {table}")[0][0], 1)
+
+    def test_run_counts_are_kept_once_per_csv_for_half_a_year(self) -> None:
+        save_run(self.db, "old.csv", NOW - KEEP_DONE - timedelta(days=1), 9, 9)
+        save_run(self.db, "a.csv", NOW, 5, 0)
+        save_run(self.db, "a.csv", NOW, 7, 7)
+        self.assertEqual(self.query("SELECT * FROM import_run"), [("a.csv", "2026-12-11 09:32:00", 5, 0)])
+
+    def test_open_rows_skip_done_old_and_reopened(self) -> None:
+        since = NOW - timedelta(days=30)
+        self.assertEqual(open_rows(self.db, since), [])
+        self.assertFalse(self.db.exists())  # 読むだけでは作らない
+        save(self.db, ROWS, "old.csv", since - timedelta(seconds=1))
+        save(self.db, [{**ROWS[0], "明細番号": str(i)} for i in range(1, 4)], "a.csv", NOW)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE warning SET status = 'done' WHERE id = 3")
+            conn.execute("INSERT INTO warning_event (warning_id, action, at) VALUES (4, 'reopen', 'x')")
+            conn.commit()
+        self.assertEqual(
+            open_rows(self.db, since),
+            [{"id": 5, "category": "引当", "order_no": "202369470", "order_ref": "503-1111111-2222222", "line_no": "3"}],
+        )
+
+    def test_auto_resolve_writes_reason_and_history_only_for_open_rows(self) -> None:
+        save(self.db, [{**ROWS[0], "明細番号": str(i)} for i in range(1, 4)], "a.csv", NOW)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE warning SET status = 'done', resolved_at = 'x', memo = '人のメモ' WHERE id = 2")
+            conn.execute("INSERT INTO warning_event (warning_id, action, at) VALUES (3, 'reopen', 'x')")
+            conn.commit()
+        self.assertEqual(auto_resolve(self.db, {1: "理由", 2: "理由", 3: "理由", 99: "理由"}, NOW), 1)
+        self.assertEqual(
+            self.query("SELECT status, resolved_by, resolved_at, memo FROM warning ORDER BY id"),
+            [("done", None, "2026-12-11 09:32:00", "自動: 理由"), ("done", None, "x", "人のメモ"), ("open", None, None, None)],
+        )
+        self.assertEqual(
+            self.query("SELECT warning_id, user_id, memo FROM warning_event WHERE action = 'auto'"), [(1, None, "自動: 理由")]
+        )
+        self.assertEqual(self.query("SELECT COUNT(*) FROM rms_memo")[0][0], 0)  # RMS には送らない
+        self.assertEqual(auto_resolve(self.db, {}, NOW), 0)
 
     def test_rms_memo_added_to_existing_database(self) -> None:
         """No.46 の表だけがある DB を開くと rms_memo が足され、既存の行はそのまま（No.51）。"""
