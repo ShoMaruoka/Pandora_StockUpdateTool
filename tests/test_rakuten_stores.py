@@ -40,6 +40,12 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(store.substatus_ship_todo, ship_todo, name)
             self.assertEqual(store.substatus_ship_done, ship_done, name)
 
+    def test_direct_substatus_ids_match_rms(self):
+        expected = {"pandora": (151426, 151425), "pandoraplus": (315125, 315124), "lifeplaza": (296314, 21558)}
+        for name, ids in expected.items():
+            store = get_store(name)
+            self.assertEqual((store.substatus_maker, store.substatus_wait), ids, name)
+
     def test_order_prefix(self):
         self.assertEqual(get_store("pandora").order_prefix, "210619")
         self.assertEqual(get_store("pandoraplus").order_prefix, "431717")

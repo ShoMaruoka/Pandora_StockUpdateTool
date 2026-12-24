@@ -4,7 +4,8 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 # 楽天のステータス
@@ -33,7 +34,10 @@ ORDER_DATE_BEFORE_DAYS = 3
 YAHOO_KEEP_CARRIERS = frozenset({"1001", "1002", "1006", "1004"})  # ヤマト・佐川・福山・西濃
 YAHOO_OTHER_CARRIER = "1000"
 YAHOO_MAX_INVOICES = 2  # ShipInvoiceNumber1・2
+YAHOO_STATUS_START = 1  # ストアステータス 1 DB済→注文処理開始
+YAHOO_STATUS_MAKER = 4  # ストアステータス 4 メーカー納期未
 YAHOO_STATUS_SHIP_WAIT = 5  # ストアステータス 5 発送待ち
+YAHOO_SHIP_STATUS_READY = 1  # 出荷ステータス 1 出荷可
 YAHOO_SHIP_STATUS_PROCESSING = 2  # 出荷ステータス 2 出荷処理中
 
 ERROR_LIMIT = 20
@@ -212,6 +216,88 @@ def order_dates_ok(order_dates: list[date], rms_order_date: date, today: date) -
         return False
     start = rms_order_date - timedelta(days=ORDER_DATE_BEFORE_DAYS)
     return all(start <= d <= today for d in order_dates)
+
+
+# ---- ⑤ メーカー直送の振り分け（No.67。楽天と Yahoo で同じ見分け方を使う） ----
+
+DIRECT_OTHER = "other"  # 直送だけではない（在庫品・混在・受注番号 2 件以上・欠品あり・受注なし）
+DIRECT_WAITING = "waiting"  # 直送だけ・納期が未回答
+DIRECT_FIXED = "fixed"  # 直送だけ・納期が決まっている
+
+# 楽天のサブステータス（今の場所）
+PLACE_THANKS = "thanks"  # サンクス【未】
+PLACE_MAKER = "maker"  # メーカー納期未
+PLACE_WAIT = "wait"  # 発送待ち
+
+# すること
+MOVE_MAKER = "to_maker"  # メーカー納期未へ
+MOVE_THANKS = "to_thanks"  # 出荷日を入れてサンクス【未】へ戻す
+MOVE_DATE = "date"  # 出荷日だけ入れる
+MOVE_SHIP = "to_ship"  # 送り状番号反映【済】／【未】へ
+
+
+@dataclass(frozen=True)
+class OrderLine:
+    """基幹の受注明細 1 行（T610受注＋T611受注明細）。"""
+
+    order_no: int
+    ship_date: date | None  # 受注の出荷日。未回答の受注にも仮の日付が入っている
+    direct: int = 0  # 仕入数（メーカー直送）
+    stock: int = 0  # 在庫引当数
+    incoming: int = 0  # 入庫予定数
+    short: int = 0  # 欠品数
+    tanto: bool = False  # 担当CHK
+    nouhin: bool = False  # 納品CHK
+
+
+@dataclass(frozen=True)
+class DirectState:
+    kind: str
+    ship_date: date | None = None  # 納期が決まっているときだけ入る
+
+
+def direct_state(lines: list[OrderLine]) -> DirectState:
+    """メーカー直送だけの注文か、納期は決まったか。未回答のときは、仮の出荷日を返さない。"""
+    if len({x.order_no for x in lines}) != 1:
+        return DirectState(DIRECT_OTHER)
+    if any(x.stock > 0 or x.incoming > 0 or x.short > 0 for x in lines):
+        return DirectState(DIRECT_OTHER)
+    direct = [x for x in lines if x.direct > 0]
+    if not direct:
+        return DirectState(DIRECT_OTHER)
+    if not all(x.tanto or x.nouhin for x in direct):
+        return DirectState(DIRECT_WAITING)
+    return DirectState(DIRECT_FIXED, direct[0].ship_date)
+
+
+def direct_move(place: str, state: DirectState, today: date) -> str | None:
+    """楽天の直送の注文を、今の場所と納期からどうするか。何もしないなら None。"""
+    if state.kind == DIRECT_WAITING:
+        return MOVE_MAKER if place == PLACE_THANKS else None
+    if state.kind != DIRECT_FIXED or state.ship_date is None:
+        return None
+    if place == PLACE_MAKER:
+        return MOVE_THANKS
+    if state.ship_date <= today:  # 日曜が出荷日の注文を取り残さないよう「今日以前」
+        return MOVE_SHIP
+    return MOVE_DATE if place == PLACE_THANKS else None
+
+
+def remove_waiting(memo: str | None) -> str:
+    """ひとことメモから「納期未回答」（後ろの全角空白ごと）を消す。仕入先名は残す。"""
+    return re.sub("納期未回答　?", "", memo or "")
+
+
+def fill_ship_date(slips: list[Slip], day: date | None) -> list[Slip]:
+    """直送の送り状は出荷日が空のことが多い。空なら受注の出荷日にする。"""
+    return [s if s.ship_date else replace(s, ship_date=day) for s in slips]
+
+
+def foreign_numbers(existing, slips: list[Slip]) -> list[str]:
+    """モール側に入っている番号のうち、販売管理に無いもの（人が直接入れた番号）。"""
+    known = {s.key for s in slips}
+    numbers = [normalize_tracking(n) for n in existing]
+    return [n for n in numbers if n and n not in known]
 
 
 # ---- Yahoo ----

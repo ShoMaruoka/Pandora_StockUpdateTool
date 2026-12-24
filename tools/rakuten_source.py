@@ -10,7 +10,7 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 
-from rakuten_rules import Slip
+from rakuten_rules import OrderLine, Slip
 from secrets_dir import config_path
 
 CONFIG_NAME = "pandoradb.json"
@@ -37,6 +37,13 @@ LEFT JOIN (
 ) B ON A.受注番号 = B.受注番号 AND A.倉庫CD = B.区分
 """
 ORDER_DATES_SQL = f"SELECT 受注日 FROM {MEDICAL}.T610受注 WHERE 得意先CD = ? AND 客先注文番号 = ?"
+# 受注の明細（No.67）。明細の無い受注も 1 行返る（受注番号が 2 件以上かを数えるため）
+LINES_SQL = f"""
+SELECT T610.受注番号, T610.出荷日, T611.仕入数, T611.在庫引当数, T611.入庫予定数, T611.欠品数, T611.担当CHK, T611.納品CHK
+FROM {MEDICAL}.T610受注 T610
+LEFT JOIN {MEDICAL}.T611受注明細 T611 ON T610.受注番号 = T611.受注番号
+WHERE T610.得意先CD = ? AND T610.客先注文番号 = ?
+"""
 TT200_DELETE_SQL = "DELETE FROM [dbo].[TT200RMS受注更新データ] WHERE ROrderID = ?"
 TT200_INSERT_SQL = "INSERT INTO [dbo].[TT200RMS受注更新データ] (ROrderID, 処理Flg, 更新日) VALUES (?, 1, ?)"
 
@@ -135,6 +142,21 @@ def is_multi_warehouse(cursor, customer_no: str, customer_cd: str) -> bool:
 def read_order_dates(cursor, customer_no: str, customer_cd: str) -> list[date]:
     cursor.execute(ORDER_DATES_SQL, customer_cd, customer_no)
     return [d for d in (_to_date(r[0]) for r in cursor.fetchall()) if d]
+
+
+def read_lines(cursor, customer_no: str, customer_cd: str) -> list[OrderLine]:
+    """受注の明細。担当CHK・納品CHK は 1 が「付いている」（2 は付いていない）。"""
+    cursor.execute(LINES_SQL, customer_cd, customer_no)
+    return [OrderLine(
+        order_no=row["受注番号"],
+        ship_date=_to_date(row["出荷日"]),
+        direct=int(row["仕入数"] or 0),
+        stock=int(row["在庫引当数"] or 0),
+        incoming=int(row["入庫予定数"] or 0),
+        short=int(row["欠品数"] or 0),
+        tanto=int(row["担当CHK"] or 0) == 1,
+        nouhin=int(row["納品CHK"] or 0) == 1,
+    ) for row in _rows(cursor)]
 
 
 def write_tt200(connection, order_no: str, now: datetime) -> None:

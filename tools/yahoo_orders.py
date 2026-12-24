@@ -35,8 +35,9 @@ TOKEN_URL = "https://auth.login.yahoo.co.jp/yconnect/v2/token"
 API = "https://circus.shopping.yahooapis.jp/ShoppingWebService/V1/"
 CONFIG_NAME = "yahoo_order.json"
 REQUIRED_KEYS = ("client_id", "client_secret", "refresh_token", "seller_id")
-LIST_FIELDS = "OrderId,OrderTime,StoreStatus,ShipDate,ShipCompanyCode,ShipInvoiceNumber1,ShipInvoiceNumber2"
+LIST_FIELDS = "OrderId,OrderTime,StoreStatus,ShipStatus,ShipDate,ShipCompanyCode,ShipInvoiceNumber1,ShipInvoiceNumber2"
 LIST_MAX = 2000
+NOTES_MAX_BYTES = 1500  # orderChange の Notes（社内メモ）の上限。数え方は資料に無いので UTF-8 で数える
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 INTERVAL_SECONDS = 1.0
 RETRY_WAIT_SECONDS = 10.0
@@ -72,6 +73,7 @@ class YahooOrder:
     ship_date: date | None
     ship_company: str
     invoices: tuple[str, ...]
+    ship_status: int | None = None  # 1 出荷可・2 出荷処理中・3 出荷済み・4 着荷済み。読めなければ None
 
 
 def load_config(path: Path | None = None) -> tuple[dict, Path]:
@@ -279,13 +281,20 @@ class Yahoo:
             raise YahooStop(f"注文の検索に失敗: {exc}") from None
         return parse_list(root)
 
+    def get_notes(self, order_id: str) -> str | None:
+        """今の社内メモ。項目が返らなければ None（空のメモと区別し、書き込みで消さないため）。
+
+        注文番号と社内メモだけを要求する（お客様の情報は読まない）。"""
+        root = self._post("orderInfo", build_info_xml(self.seller_id, order_id))
+        return parse_notes(root, order_id)
+
     # ---- 更新 ----
 
     def change_order(self, order_id: str, *, ship_date: date | None = None, store_status: int | None = None,
-                     ship_company: str = "", invoices: tuple[str, ...] = ()) -> None:
+                     ship_company: str = "", invoices: tuple[str, ...] = (), notes: str | None = None) -> None:
         self._post("orderChange", build_change_xml(self.seller_id, order_id, ship_date=ship_date,
                                                    store_status=store_status, ship_company=ship_company,
-                                                   invoices=invoices))
+                                                   invoices=invoices, notes=notes))
 
     def ship_status_processing(self, order_id: str) -> None:
         self._post("orderShipStatusChange", build_ship_status_xml(self.seller_id, order_id))
@@ -396,15 +405,22 @@ def build_list_xml(seller_id: str, store_status: int, order_from: datetime, orde
 
 
 def build_change_xml(seller_id: str, order_id: str, *, ship_date: date | None = None, store_status: int | None = None,
-                     ship_company: str = "", invoices: tuple[str, ...] = ()) -> str:
+                     ship_company: str = "", invoices: tuple[str, ...] = (), notes: str | None = None) -> str:
     if len(invoices) > 2:
         raise ValueError("Yahoo に送れる伝票番号は 2 つまで")
+    if notes is not None and notes_too_long(notes):
+        raise ValueError(f"Yahoo の社内メモは {NOTES_MAX_BYTES} バイトまで")
     req = ET.Element("Req")
     target = _sub(req, "Target")
     _sub(target, "OrderId", order_id)
     order = _sub(req, "Order")
     if store_status is not None:
         _sub(order, "StoreStatus", store_status)
+    if notes is not None:
+        _sub(order, "Notes", notes)
+        if not (ship_company or invoices or ship_date):
+            _sub(req, "SellerId", seller_id)
+            return _xml(req)
     ship = _sub(order, "Ship")
     if ship_company:
         _sub(ship, "ShipCompanyCode", ship_company)
@@ -412,6 +428,19 @@ def build_change_xml(seller_id: str, order_id: str, *, ship_date: date | None = 
         _sub(ship, f"ShipInvoiceNumber{i}", number)
     if ship_date:
         _sub(ship, "ShipDate", ship_date.strftime("%Y%m%d"))
+    _sub(req, "SellerId", seller_id)
+    return _xml(req)
+
+
+def notes_too_long(notes: str) -> bool:
+    return len(notes.encode("utf-8")) > NOTES_MAX_BYTES
+
+
+def build_info_xml(seller_id: str, order_id: str) -> str:
+    req = ET.Element("Req")
+    target = _sub(req, "Target")
+    _sub(target, "OrderId", order_id)
+    _sub(target, "Field", "OrderId,Notes")
     _sub(req, "SellerId", seller_id)
     return _xml(req)
 
@@ -479,6 +508,18 @@ def _datetime(text: str | None) -> datetime | None:
     return None
 
 
+def parse_notes(root: ET.Element, order_id: str) -> str | None:
+    if (root.findtext(".//OrderId") or "").strip() != order_id:
+        return None
+    node = root.find(".//Notes")
+    return None if node is None else (node.text or "")
+
+
+def _int(text: str | None) -> int | None:
+    text = (text or "").strip()
+    return int(text) if text.isdigit() else None
+
+
 def parse_list(root: ET.Element) -> list[YahooOrder]:
     orders = []
     for info in root.iter("OrderInfo"):
@@ -491,5 +532,6 @@ def parse_list(root: ET.Element) -> list[YahooOrder]:
             ship_date=_date(info.findtext("ShipDate")),
             ship_company=(info.findtext("ShipCompanyCode") or "").strip(),
             invoices=tuple(n.strip() for n in invoices),
+            ship_status=_int(info.findtext("ShipStatus")),
         ))
     return orders

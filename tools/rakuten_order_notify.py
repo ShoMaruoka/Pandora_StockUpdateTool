@@ -25,9 +25,11 @@ STEP_LABELS = {
     "memo": "注残警告のメモ",  # No.51
     "info": "② 受注情報反映",
     "thanks": "④ サンクス【未】の振り分け",
+    "direct": "⑤ 直送の振り分け",  # No.67
     "ship": "① 運送便番号反映",
+    "notes": "Yahoo の社内メモ",  # No.67
 }
-STEP_ORDER = ("memo", "info", "thanks", "ship")
+STEP_ORDER = ("memo", "info", "thanks", "direct", "ship", "notes")
 
 UPDATED_COLUMNS = ["処理", "注文番号", "客先注文番号", "内容"]
 ERROR_COLUMNS = ["処理", "注文番号", "客先注文番号", "理由"]
@@ -112,12 +114,12 @@ def build_notices(result: StoreResult, *, now: datetime, state: DailyState, dry_
 
     if result.changed:
         notices.append(_csv(f"{head} 自動では送らなかった注文が {len(result.changed)} 件あります"
-                            "（送った後に基幹で送り状が変わった・古い受注が混ざる）。基幹と管理画面を確認してください。",
+                            "（送った後に基幹で送り状が変わった・古い受注が混ざる・メモが長すぎる）。基幹と管理画面を確認してください。",
                             result.changed, CHANGED_COLUMNS, f"{prefix}_changed_{stamp}.csv"))
 
     if result.todo and now.hour >= DAILY_HOUR and not state.done(result.name, KEY_TODO, today):
         notices.append(_csv(f"{head} 人が直す注文が {len(result.todo)} 件あります（送り状 2 件以上・その他の配送会社・"
-                            "運送便フラグ・複数倉庫など）。管理画面で送り状とサブステータスを確認してください。",
+                            "運送便フラグ・複数倉庫・管理画面に別の送り状番号など）。管理画面で送り状とサブステータスを確認してください。",
                             result.todo, TODO_COLUMNS, f"{prefix}_todo_{stamp}.csv"))
         if not dry_run:
             state.mark(result.name, KEY_TODO, today)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import rakuten_order_update as up  # noqa: E402
 from rakuten_rms import Order, Package, RmsOrderError, RmsStop, Shipping  # noqa: E402
-from rakuten_rules import Slip  # noqa: E402
+from rakuten_rules import DIRECT_FIXED, DIRECT_OTHER, DIRECT_WAITING, DirectState, Slip  # noqa: E402
 from rakuten_stores import get_store  # noqa: E402
 from yahoo_orders import YahooOrder, YahooOrderError  # noqa: E402
 
@@ -61,11 +61,12 @@ class FakeRms:
 
 
 class FakeKikan:
-    def __init__(self, info=None, slips=None, multi=None, dates=None):
+    def __init__(self, info=None, slips=None, multi=None, dates=None, direct=None):
         self._info = info or {}
         self._slips = slips or {}
         self._multi = multi or {}
         self._dates = dates or {}
+        self._direct = direct or {}
 
     def order_dates(self, cno):
         return self._dates.get(cno, [TODAY])
@@ -73,7 +74,10 @@ class FakeKikan:
     def info(self, cno):
         return self._info.get(cno)
 
-    def slips(self, cno):
+    def direct(self, cno):
+        return self._direct.get(cno, DirectState(DIRECT_OTHER))
+
+    def slips(self, cno, lookback=None):
         return self._slips.get(cno, [])
 
     def multi(self, cno):
@@ -314,13 +318,150 @@ class RakutenRunTest(Base):
         self.assertEqual(result.changed[0]["理由"], "ひとことメモが 1,000 文字を超える")
         self.assertEqual(self.run_rakuten(rms, kikan, steps=["info"]).changed, [])
 
+WAITING = DirectState(DIRECT_WAITING)
+TOMORROW = TODAY + timedelta(days=1)
+YESTERDAY = TODAY - timedelta(days=1)
+
+
+def fixed(day):
+    return DirectState(DIRECT_FIXED, day)
+
+
+class DirectRunTest(Base):
+    """⑤ メーカー直送の振り分け（No.67）。"""
+    NO = "210619-20261215-0000000009"
+
+    def one(self, sub, state, *, slips=(), run=1, **order):
+        o = rorder("0000000009", sub=sub, **order)
+        self.rms = FakeRms({(300, sub): [o.number]}, [o])
+        kikan = FakeKikan(direct={"0000000009": state}, slips={"0000000009": list(slips)},
+                          info={"0000000009": {"ship": "", "memo": "x"}},
+                          dates={"0000000009": [order.get("order_date", TODAY)]})
+        for _ in range(run):
+            self.result = self.run_rakuten(self.rms, kikan)
+        self.assertEqual(self.result.stopped, "")
+        return self.rms.calls
+
+    def test_waiting_goes_to_maker(self):
+        calls = self.one(PANDORA.substatus_thanks, WAITING, slips=[Slip("1", "1001", TODAY)])
+        self.assertEqual(calls, [("substatus", self.NO, PANDORA.substatus_maker)])
+
+    def test_waiting_in_maker_or_wait_stays(self):
+        for sub in (PANDORA.substatus_maker, PANDORA.substatus_wait):
+            self.assertEqual(self.one(sub, WAITING), [])
+
+    def test_fixed_future_in_thanks_sets_date_only(self):
+        calls = self.one(PANDORA.substatus_thanks, fixed(TOMORROW))
+        self.assertEqual(calls, [("shipping", self.NO, 555, [Shipping(1000, "", "1000", "2026-12-16")])])
+        self.assertEqual(self.one(PANDORA.substatus_thanks, fixed(TOMORROW), ship_date="2026-12-16"), [])
+
+    def test_fixed_in_maker_returns_to_thanks(self):
+        calls = self.one(PANDORA.substatus_maker, fixed(TOMORROW), memo="納期未回答　仕入先A 1234567 ■")
+        self.assertEqual(calls, [
+            ("memo", self.NO, "仕入先A 1234567 ■"),
+            ("shipping", self.NO, 555, [Shipping(1000, "", "1000", "2026-12-16")]),
+            ("substatus", self.NO, PANDORA.substatus_thanks)])
+
+    def test_moved_back_by_hand_is_left_alone(self):
+        self.assertEqual(len(self.one(PANDORA.substatus_thanks, WAITING, run=3)), 1)
+
+    def test_fixed_future_in_wait_stays(self):
+        self.assertEqual(self.one(PANDORA.substatus_wait, fixed(TOMORROW)), [])
+
+    def test_ship_day_sends_and_done_with_order_ship_date(self):
+        for sub in (PANDORA.substatus_thanks, PANDORA.substatus_wait):
+            (self.dir / "sent.csv").unlink(missing_ok=True)
+            calls = self.one(sub, fixed(YESTERDAY), slips=[Slip("1111", "1001", None)])
+            self.assertEqual(calls, [
+                ("shipping", self.NO, 555, [Shipping(1000, "1111", "1001", "2026-12-14")]),
+                ("substatus", self.NO, PANDORA.substatus_ship_done)])
+
+    def test_ship_day_without_number_goes_todo(self):
+        calls = self.one(PANDORA.substatus_wait, fixed(TODAY))
+        self.assertEqual(calls, [("substatus", self.NO, PANDORA.substatus_ship_todo)])
+        self.assertEqual(self.result.todo, [])
+
+    def test_ship_day_exceptions_go_todo(self):
+        two = [Slip("1", "1001", None), Slip("2", "1001", None)]
+        for slips, memo in ((two, ""), ([Slip("1", "1000", None)], ""), ([Slip("1", "1001", None)], "※確認")):
+            (self.dir / "sent.csv").unlink(missing_ok=True)
+            calls = self.one(PANDORA.substatus_thanks, fixed(TODAY), slips=slips, memo=memo)
+            self.assertEqual([c[0] for c in calls], ["shipping", "substatus"])
+            self.assertEqual(calls[-1][2], PANDORA.substatus_ship_todo)
+            self.assertEqual(len(self.result.todo), 1)
+
+    def test_foreign_number_is_not_overlaid(self):
+        # RMS に人が入れた番号（ダミーなど）がある: 番号は送らず【未】へ
+        calls = self.one(PANDORA.substatus_wait, fixed(TODAY), slips=[Slip("1111", "1001", None)], numbers=("DUMMY",))
+        self.assertEqual(calls, [("substatus", self.NO, PANDORA.substatus_ship_todo)])
+        self.assertIn("販売管理に無い", self.result.todo[0]["理由"])
+        # 【未】になった後の ① でも足さない。販売管理に番号が無くても知らせる
+        for slips in ([Slip("1111", "1001", None)], []):
+            self.assertEqual(self.one(PANDORA.substatus_ship_todo, fixed(TODAY), slips=slips, numbers=("DUMMY",)), [])
+            self.assertEqual(len(self.result.todo), 1)
+
+    def test_same_number_in_rms_is_done(self):
+        calls = self.one(PANDORA.substatus_wait, fixed(TODAY), slips=[Slip("1111", "1001", None)], numbers=("1111",))
+        self.assertEqual(calls, [("substatus", self.NO, PANDORA.substatus_ship_done)])
+
+    def test_late_number_is_sent_by_ship_step_with_order_date(self):
+        calls = self.one(PANDORA.substatus_ship_todo, fixed(YESTERDAY), slips=[Slip("1111", "1001", None)])
+        self.assertEqual(calls[0][3], [Shipping(1000, "1111", "1001", "2026-12-14")])
+        self.assertEqual(calls[1], ("substatus", self.NO, PANDORA.substatus_ship_done))
+
+    def test_not_direct_in_maker_or_wait_is_left_alone(self):
+        for sub in (PANDORA.substatus_maker, PANDORA.substatus_wait):
+            self.assertEqual(self.one(sub, DirectState(DIRECT_OTHER), slips=[Slip("1", "1001", TODAY)]), [])
+
+    def test_older_than_30_days_only_direct(self):
+        old = TODAY - timedelta(days=45)
+        slips = [Slip("1111", "1001", TODAY)]
+        for sub in (PANDORA.substatus_thanks, PANDORA.substatus_ship_todo):
+            self.assertEqual(self.one(sub, DirectState(DIRECT_OTHER), slips=slips, order_date=old), [])
+            self.assertNotEqual(self.one(sub, fixed(TODAY), slips=slips, order_date=old), [])
+            (self.dir / "sent.csv").unlink(missing_ok=True)
+
+    def test_resume_after_error(self):
+        o = rorder("0000000009", sub=PANDORA.substatus_maker)
+        rms = FakeRms({(300, PANDORA.substatus_maker): [o.number]}, [o], fail={("substatus", o.number): RmsOrderError("x")})
+        kikan = FakeKikan(direct={"0000000009": fixed(TOMORROW)})
+        self.run_rakuten(rms, kikan)
+        rms.fail = {}
+        self.run_rakuten(rms, kikan)
+        self.assertEqual(rms.calls[-1], ("substatus", o.number, PANDORA.substatus_thanks))
+
+    def test_dry_run_changes_nothing(self):
+        o = rorder("0000000009", sub=PANDORA.substatus_thanks)
+        rms = FakeRms({(300, PANDORA.substatus_thanks): [o.number]}, [o])
+        result = self.run_rakuten(rms, FakeKikan(direct={"0000000009": WAITING}), dry_run=True)
+        self.assertEqual(rms.calls, [])
+        self.assertFalse((self.dir / "sent.csv").exists())
+        self.assertIn("メーカー納期未へ", result.updated[0]["内容"])
+
+    def test_only_thanks_leaves_direct(self):
+        o = rorder("0000000009", sub=PANDORA.substatus_thanks)
+        rms = FakeRms({(300, PANDORA.substatus_thanks): [o.number]}, [o])
+        kikan = FakeKikan(direct={"0000000009": fixed(TODAY)}, slips={"0000000009": [Slip("1", "1001", TODAY)]})
+        self.run_rakuten(rms, kikan, steps=("thanks",))
+        self.assertEqual(rms.calls, [])
+
+
 class FakeYahoo:
-    def __init__(self, orders):
+    def __init__(self, orders, notes=None):
         self.orders = orders
         self.calls = []
+        self.notes = notes or {}  # {注文番号: 社内メモ / None（項目なし）/ 例外}
+        self.listed = []
 
     def list_orders(self, status, start, end):
-        return list(self.orders)
+        self.listed.append(status)
+        return [o for o in self.orders if o.store_status == status]
+
+    def get_notes(self, order_id):
+        value = self.notes.get(order_id, "")
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def change_order(self, order_id, **kw):
         self.calls.append(("change", order_id, kw))
@@ -329,8 +470,8 @@ class FakeYahoo:
         self.calls.append(("status", order_id))
 
 
-def yorder(n, invoices=()):
-    return YahooOrder(f"pandora-{n}", datetime(2026, 12, 14, 20, 0), 1, None, "1000", invoices)
+def yorder(n, invoices=(), status=1, ship_status=1, time=datetime(2026, 12, 14, 20, 0)):
+    return YahooOrder(f"pandora-{n}", time, status, None, "1000", invoices, ship_status)
 
 
 class YahooRunTest(Base):
@@ -383,12 +524,137 @@ class YahooRunTest(Base):
         self.assertEqual(len(result.errors), 1)
 
 
+class YahooDirectTest(YahooRunTest):
+    """Yahoo のメーカー直送・発送待ちの送り状番号・社内メモ（No.67）。"""
+    NO, CNO = "pandora-10031009", "dora-10031009"
+
+    def one(self, state, *, steps=("info", "direct", "ship"), slips=(), run=1, notes="", memo="", fresh=True, **order):
+        if fresh:
+            (self.dir / "sent.csv").unlink(missing_ok=True)
+        api = FakeYahoo([yorder("10031009", **order)], notes={self.NO: notes})
+        kikan = FakeKikan(direct={self.CNO: state}, slips={self.CNO: list(slips)},
+                          info={self.CNO: {"ship": "", "memo": memo}},
+                          dates={self.CNO: [order.get("time", datetime(2026, 12, 14)).date()]})
+        for _ in range(run):
+            self.result = self.run_yahoo(api, kikan, steps=steps)
+        self.assertEqual(self.result.stopped, "")
+        return api.calls
+
+    def test_waiting(self):
+        self.assertEqual(self.one(WAITING, slips=[Slip("1", "1001", TODAY)]),
+                         [("change", self.NO, {"ship_date": None, "store_status": 4, "ship_company": "", "invoices": ()})])
+        self.assertEqual(self.one(WAITING, status=4), [])
+        self.assertEqual(self.one(WAITING, status=5), [])
+
+    def test_fixed_future_moves_to_wait_with_date(self):
+        for status in (1, 4):
+            self.assertEqual(self.one(fixed(TOMORROW), status=status),
+                             [("change", self.NO, {"ship_date": TOMORROW, "store_status": 5, "ship_company": "", "invoices": ()})])
+        self.assertEqual(self.one(fixed(TOMORROW), status=5), [])
+
+    def test_ship_day_from_start(self):
+        calls = self.one(fixed(TODAY), slips=[Slip("a1", "1001", None)])
+        self.assertEqual(calls, [
+            ("change", self.NO, {"ship_date": TODAY, "store_status": 5, "ship_company": "1001", "invoices": ("a1",)}),
+            ("status", self.NO)])
+
+    def test_ship_day_in_wait(self):
+        calls = self.one(fixed(YESTERDAY), status=5, slips=[Slip("a1", "1001", None)])
+        self.assertEqual(calls, [
+            ("change", self.NO, {"ship_date": YESTERDAY, "store_status": None, "ship_company": "1001", "invoices": ("a1",)}),
+            ("status", self.NO)])
+        self.assertEqual(self.one(fixed(TODAY), status=5), [("status", self.NO)])
+
+    def test_shipped_order_is_not_set_back(self):
+        for ship_status in (2, 3, 4, 0, None):
+            for status in (1, 5):
+                calls = self.one(fixed(TODAY), status=status, ship_status=ship_status)
+                self.assertNotIn(("status", self.NO), calls)
+
+    def test_existing_number_is_kept(self):
+        calls = self.one(fixed(TODAY), status=5, ship_status=2, invoices=("DUMMY",), slips=[Slip("a1", "1001", None)])
+        self.assertEqual(calls, [])
+        self.assertIn("販売管理に無い", self.result.todo[0]["理由"])
+        self.assertEqual(self.one(fixed(TODAY), status=5, ship_status=2, invoices=("a1",), slips=[Slip("a1", "1001", None)]), [])
+        self.assertEqual(self.result.todo, [])
+
+    def test_moved_back_by_hand_is_left_alone(self):
+        self.assertEqual(len(self.one(WAITING, run=3)), 1)
+        self.assertEqual(len(self.one(fixed(TOMORROW), run=3)), 1)
+
+    def test_older_than_30_days(self):
+        old = datetime(2026, 11, 1, 9, 0)
+        self.assertEqual(len(self.one(WAITING, time=old)), 1)
+        self.assertEqual(self.one(DirectState(DIRECT_OTHER), time=old, slips=[Slip("a1", "1001", TODAY)]), [])
+
+    def test_stock_number_entered_after_move(self):
+        # 在庫品: 朝に発送待ちへ移り、夕方に番号が入った
+        other, slips = DirectState(DIRECT_OTHER), [Slip("a1", "1001", TODAY)]
+        expected = [("change", self.NO, {"ship_date": TODAY, "store_status": None, "ship_company": "1001", "invoices": ("a1",)})]
+        self.assertEqual(self.one(other, status=5, ship_status=2, slips=slips), expected)
+        self.assertEqual(self.one(other, status=5, ship_status=2, slips=slips, run=2), expected)
+        self.assertEqual(self.one(other, status=5, ship_status=2, slips=slips, invoices=("x",)), [])
+        self.assertEqual(self.one(other, status=4, slips=slips), [])
+
+    def test_notes_added_in_front_once(self):
+        calls = self.one(DirectState(DIRECT_OTHER), steps=("notes",), notes="元のメモ\n2 行目", memo="横浜 1234567　", run=2)
+        self.assertEqual(calls, [("change", self.NO, {"notes": "横浜 1234567 元のメモ\n2 行目"})])
+        self.assertEqual(self.one(WAITING, steps=("notes",), notes="", memo="納期未回答　A 1234567"),
+                         [("change", self.NO, {"notes": "納期未回答　A 1234567"})])
+
+    def test_notes_not_written(self):
+        cases = {"読めない": dict(notes=None, memo="m"), "読み取りエラー": dict(notes=YahooOrderError("x"), memo="m"),
+                 "基幹のメモなし": dict(notes="a", memo=" "), "先頭に同じメモ": dict(notes="m a", memo="m"),
+                 "発送待ち": dict(notes="a", memo="m", status=5)}
+        for name, kw in cases.items():
+            self.assertEqual(self.one(DirectState(DIRECT_OTHER), steps=("notes",), **kw), [], name)
+
+    def test_notes_over_limit_noticed_once(self):
+        self.assertEqual(self.one(DirectState(DIRECT_OTHER), steps=("notes",), notes="あ" * 500, memo="m"), [])
+        self.assertEqual(len(self.result.changed), 1)
+        self.one(DirectState(DIRECT_OTHER), steps=("notes",), notes="あ" * 500, memo="m", fresh=False)
+        self.assertEqual(self.result.changed, [])
+
+    def test_notes_failure_does_not_stop_move(self):
+        orders = [yorder(str(20000000 + i)) for i in range(30)]
+
+        class NoteFails(FakeYahoo):
+            def change_order(self, order_id, **kw):
+                if "notes" in kw:
+                    raise YahooOrderError("notes")
+                super().change_order(order_id, **kw)
+        api = NoteFails(orders)
+        cnos = [f"dora-{20000000 + i}" for i in range(30)]
+        kikan = FakeKikan(direct={c: WAITING for c in cnos}, info={c: {"ship": "", "memo": "m"} for c in cnos})
+        result = self.run_yahoo(api, kikan, steps=("direct", "notes"))
+        self.assertEqual(result.stopped, "")
+        self.assertEqual(len(api.calls), 30)
+
+    def test_waiting_word_removed_when_fixed(self):
+        steps = ("direct", "notes")
+        calls = self.one(fixed(TOMORROW), status=4, steps=steps, notes="納期未回答　A 1234567 元")
+        self.assertEqual(calls[0], ("change", self.NO, {"notes": "A 1234567 元"}))
+        self.assertEqual(calls[1][2]["store_status"], 5)
+        for notes in (None, "消すものなし"):
+            calls = self.one(fixed(TOMORROW), status=4, steps=steps, notes=notes)
+            self.assertEqual(len(calls), 1)
+
+    def test_dry_run(self):
+        api = FakeYahoo([yorder("10031009")])
+        kikan = FakeKikan(direct={self.CNO: WAITING}, info={self.CNO: {"ship": "", "memo": "m"}})
+        result = self.run_yahoo(api, kikan, steps=("direct", "notes"), dry_run=True)
+        self.assertEqual(api.calls, [])
+        self.assertFalse((self.dir / "sent.csv").exists())
+        self.assertEqual({r["処理"] for r in result.updated}, {"direct", "notes"})
+        self.assertEqual(api.listed, [1, 4, 5])
+
+
 class ArgsLockTest(Base):
     def test_parse_args(self):
         self.assertEqual(up.parse_args([])["stores"], ["pandora", "pandoraplus", "lifeplaza", "yahoo"])
         o = up.parse_args(["--store", "lifeplaza", "--only", "ship", "--dry-run", "--order", "242335-1"])
         self.assertEqual((o["stores"], o["steps"], o["dry_run"], o["order"]), (["lifeplaza"], ["ship"], True, "242335-1"))
-        self.assertEqual(up.parse_args([])["steps"], ["memo", "info", "thanks", "ship"])
+        self.assertEqual(up.parse_args([])["steps"], ["memo", "info", "thanks", "direct", "ship", "notes"])
         self.assertEqual(up.parse_args(["--only", "memo"])["steps"], ["memo"])
         for bad in (["--only", "x"], ["--store", "uptown"], ["--zzz"], ["--order"]):
             with self.assertRaises(SystemExit):

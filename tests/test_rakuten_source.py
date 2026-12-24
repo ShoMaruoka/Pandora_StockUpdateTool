@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import rakuten_source as src  # noqa: E402
-from rakuten_rules import Slip  # noqa: E402
+from rakuten_rules import OrderLine, Slip  # noqa: E402
 
 CONFIG = {"driver": "ODBC Driver 17 for SQL Server", "server": "db", "database": "PandoraDB", "uid": "user1", "password": "p@ss"}
 
@@ -164,6 +164,18 @@ class Tt200Test(unittest.TestCase):
             src.write_tt200(conn, "x", datetime(2026, 12, 15))
         self.assertTrue(conn.rolled_back)
         self.assertFalse(conn.committed)
+
+
+class LinesTest(unittest.TestCase):
+    def test_read_lines(self):
+        cur = FakeCursor(
+            [(10, datetime(2026, 12, 20), 2, 0, 0, 0, 1, 2), (11, None, None, None, None, None, None, None)],
+            desc("受注番号", "出荷日", "仕入数", "在庫引当数", "入庫予定数", "欠品数", "担当CHK", "納品CHK"))
+        lines = src.read_lines(cur, "0123456789", "45009")
+        self.assertEqual(lines[0], OrderLine(10, date(2026, 12, 20), 2, 0, 0, 0, True, False))
+        self.assertEqual(lines[1], OrderLine(11, None))
+        self.assertEqual(cur.calls[0][1], ("45009", "0123456789"))
+        self.assertIn("LEFT JOIN", cur.calls[0][0])
 
 
 if __name__ == "__main__":

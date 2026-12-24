@@ -121,5 +121,14 @@ class DailyTest(Base):
         self.assertFalse(DailyState(path).done("pandora", "todo", date(2026, 12, 15)))
 
 
+class DirectLabelTest(unittest.TestCase):
+    def test_direct_and_notes_are_counted_by_name(self):
+        rows = [{"処理": s, "注文番号": "x", "客先注文番号": "x", "内容": "c"} for s in ("notes", "direct", "direct")]
+        with tempfile.TemporaryDirectory() as tmp:
+            notices = build_notices(StoreResult(name="yahoo", label="Yahoo", updated=rows), now=MORNING,
+                                    state=DailyState(Path(tmp) / "s.json"))
+        self.assertIn("⑤ 直送の振り分け 2 件、Yahoo の社内メモ 1 件", str(notices[0]))
+
+
 if __name__ == "__main__":
     unittest.main()

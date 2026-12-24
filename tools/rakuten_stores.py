@@ -22,12 +22,17 @@ class Store:
     substatus_ship_todo: int = 0  # 送り状番号反映【未】
     substatus_ship_done: int = 0  # 送り状番号反映【済】
     seller_id: str = ""  # Yahoo のストアアカウント
+    substatus_maker: int = 0  # メーカー納期未（No.67）
+    substatus_wait: int = 0  # 発送待ち（No.67）
 
 
 _STORES = {
-    "pandora": Store("pandora", "パンドラ", "rakuten", "300", "rakuten_pandora.json", "210619", 209263, 188822, 188812),
-    "pandoraplus": Store("pandoraplus", "パンドラ＋", "rakuten", "300", "rakuten_pandoraplus.json", "431717", 315122, 315127, 315128),
-    "lifeplaza": Store("lifeplaza", "ライフプラザ", "rakuten", "45009", "rakuten_lifeplaza.json", "242335", 22247, 23275, 20663),
+    "pandora": Store("pandora", "パンドラ", "rakuten", "300", "rakuten_pandora.json", "210619", 209263, 188822, 188812,
+                     substatus_maker=151426, substatus_wait=151425),
+    "pandoraplus": Store("pandoraplus", "パンドラ＋", "rakuten", "300", "rakuten_pandoraplus.json", "431717", 315122, 315127, 315128,
+                         substatus_maker=315125, substatus_wait=315124),
+    "lifeplaza": Store("lifeplaza", "ライフプラザ", "rakuten", "45009", "rakuten_lifeplaza.json", "242335", 22247, 23275, 20663,
+                        substatus_maker=296314, substatus_wait=21558),
     "yahoo": Store("yahoo", "Yahoo", "yahoo", "300", "yahoo_order.json", seller_id="pandora"),
 }
 

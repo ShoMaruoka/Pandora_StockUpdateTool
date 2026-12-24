@@ -25,7 +25,7 @@ LIST_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <Result><Status>OK</Status><Search><TotalCount>2</TotalCount>
 <OrderInfo><Index>1</Index><ShipInvoiceNumber1>123456789012</ShipInvoiceNumber1><ShipInvoiceNumber2></ShipInvoiceNumber2>
 <OrderId>pandora-10031001</OrderId><OrderTime>2026-12-14T20:49:10+09:00</OrderTime><ShipCompanyCode>1002</ShipCompanyCode>
-<ShipDate>2026-12-15</ShipDate><StoreStatus>1</StoreStatus></OrderInfo>
+<ShipDate>2026-12-15</ShipDate><StoreStatus>1</StoreStatus><ShipStatus>1</ShipStatus></OrderInfo>
 <OrderInfo><Index>2</Index><OrderId>pandora-10031002</OrderId><OrderTime>2026-12-11T19:37:16+09:00</OrderTime>
 <StoreStatus>1</StoreStatus></OrderInfo>
 </Search></Result>""".encode()
@@ -349,6 +349,7 @@ class XmlTest(unittest.TestCase):
         self.assertEqual(a.ship_date, date(2026, 12, 15))
         self.assertEqual(a.ship_company, "1002")
         self.assertEqual(a.invoices, ("123456789012",))
+        self.assertEqual((a.ship_status, b.ship_status), (1, None))
         self.assertEqual(b.ship_date, None)
         self.assertEqual(b.invoices, ())
 
@@ -357,6 +358,43 @@ class XmlTest(unittest.TestCase):
         orders = api.list_orders(1, datetime(2026, 11, 15), datetime(2026, 12, 15))
         self.assertEqual([o.order_id for o in orders], ["pandora-10031001", "pandora-10031002"])
         self.assertTrue(send.calls[1]["url"].endswith("/orderList"))
+
+
+def info_xml(inner, order_id="pandora-1"):
+    return (f'<?xml version="1.0" encoding="UTF-8"?><ResultSet><Result><Status>OK</Status><OrderInfo>'
+            f"<OrderId>{order_id}</OrderId>{inner}</OrderInfo></Result></ResultSet>").encode()
+
+
+class NotesTest(unittest.TestCase):
+    def test_info_xml_asks_only_id_and_notes(self):
+        root = ET.fromstring(y.build_info_xml("pandora", "pandora-1"))
+        self.assertEqual(root.findtext("Target/OrderId"), "pandora-1")
+        self.assertEqual(root.findtext("Target/Field"), "OrderId,Notes")
+        self.assertEqual(root.findtext("SellerId"), "pandora")
+
+    def test_get_notes(self):
+        cases = [("<Notes>a\nb</Notes>", "a\nb"), ("<Notes></Notes>", ""), ("<Notes/>", ""), ("", None)]
+        for inner, expected in cases:
+            api, send, _ = yahoo([TOKEN_OK, (200, info_xml(inner))])
+            self.assertEqual(api.get_notes("pandora-1"), expected, inner)
+            self.assertTrue(send.calls[1]["url"].endswith("/orderInfo"))
+
+    def test_other_order_is_unreadable(self):
+        api, _, _ = yahoo([TOKEN_OK, (200, info_xml("<Notes>x</Notes>", "pandora-2"))])
+        self.assertIsNone(api.get_notes("pandora-1"))
+
+    def test_change_xml_notes(self):
+        root = ET.fromstring(y.build_change_xml("pandora", "pandora-1", notes="横浜 1234567 <元>\n2 行目"))
+        self.assertEqual(root.findtext("Order/Notes"), "横浜 1234567 <元>\n2 行目")
+        self.assertIsNone(root.find("Order/Ship"))
+        self.assertEqual(root.findtext("SellerId"), "pandora")
+        self.assertIsNone(ET.fromstring(y.build_change_xml("pandora", "x", store_status=4)).find("Order/Notes"))
+
+    def test_notes_limit(self):
+        self.assertFalse(y.notes_too_long("あ" * 500))
+        self.assertTrue(y.notes_too_long("あ" * 500 + "a"))
+        with self.assertRaises(ValueError):
+            y.build_change_xml("pandora", "x", notes="a" * 1501)
 
 
 if __name__ == "__main__":

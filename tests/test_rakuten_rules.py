@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import rakuten_rules as rules  # noqa: E402
 from rakuten_rules import (
     RMS_MEMO_MAX,
     append_memo,  # noqa: E402
@@ -259,6 +260,100 @@ class AppendMemoTest(unittest.TestCase):
     def test_limit(self):
         self.assertEqual(len(append_memo("a" * 995, "bcde")), RMS_MEMO_MAX)
         self.assertIsNone(append_memo("a" * 996, "bcde"))
+
+
+def line(no=1, ship=date(2026, 12, 20), direct=1, stock=0, incoming=0, short=0, tanto=True, nouhin=False):
+    return rules.OrderLine(no, ship, direct, stock, incoming, short, tanto, nouhin)
+
+
+class DirectStateTest(unittest.TestCase):
+    def test_fixed_by_either_check(self):
+        for checks in ({"tanto": True}, {"tanto": False, "nouhin": True}):
+            state = rules.direct_state([line(**checks)])
+            self.assertEqual((state.kind, state.ship_date), (rules.DIRECT_FIXED, date(2026, 12, 20)))
+
+    def test_waiting_hides_provisional_ship_date(self):
+        # 未回答の受注にも仮の出荷日が入っている。外へ出さない
+        state = rules.direct_state([line(tanto=False)])
+        self.assertEqual((state.kind, state.ship_date), (rules.DIRECT_WAITING, None))
+
+    def test_one_waiting_line_makes_order_waiting(self):
+        self.assertEqual(rules.direct_state([line(), line(tanto=False)]).kind, rules.DIRECT_WAITING)
+
+    def test_lines_without_quantity_are_ignored(self):
+        self.assertEqual(rules.direct_state([line(), line(direct=0, tanto=False)]).kind, rules.DIRECT_FIXED)
+
+    def test_other(self):
+        cases = {
+            "受注なし": [],
+            "在庫品": [line(direct=0, stock=1)],
+            "混在": [line(), line(direct=0, stock=1)],
+            "入庫予定あり": [line(), line(direct=0, incoming=1)],
+            "欠品あり": [line(), line(direct=0, short=1)],
+            "受注番号 2 件": [line(1), line(2)],
+            "明細の無い 2 件目": [line(1), line(2, direct=0)],
+        }
+        for name, lines in cases.items():
+            state = rules.direct_state(lines)
+            self.assertEqual((state.kind, state.ship_date), (rules.DIRECT_OTHER, None), name)
+
+
+class DirectMoveTest(unittest.TestCase):
+    TODAY = date(2026, 12, 21)
+
+    def move(self, place, kind, ship=None):
+        return rules.direct_move(place, rules.DirectState(kind, ship), self.TODAY)
+
+    def test_table(self):
+        past, today, future = date(2026, 12, 20), self.TODAY, date(2026, 12, 22)
+        fixed, waiting = rules.DIRECT_FIXED, rules.DIRECT_WAITING
+        t, m, w = rules.PLACE_THANKS, rules.PLACE_MAKER, rules.PLACE_WAIT
+        cases = [
+            (t, waiting, None, rules.MOVE_MAKER),
+            (t, fixed, future, rules.MOVE_DATE),
+            (t, fixed, today, rules.MOVE_SHIP),
+            (t, fixed, past, rules.MOVE_SHIP),
+            (m, waiting, None, None),
+            (m, fixed, future, rules.MOVE_THANKS),
+            (m, fixed, today, rules.MOVE_THANKS),
+            (m, fixed, past, rules.MOVE_THANKS),
+            (w, waiting, None, None),
+            (w, fixed, future, None),
+            (w, fixed, today, rules.MOVE_SHIP),
+            (w, fixed, past, rules.MOVE_SHIP),
+        ]
+        for place, kind, ship, expected in cases:
+            self.assertEqual(self.move(place, kind, ship), expected, (place, kind, ship))
+
+    def test_no_ship_date_or_other_does_nothing(self):
+        for place in (rules.PLACE_THANKS, rules.PLACE_MAKER, rules.PLACE_WAIT):
+            self.assertIsNone(self.move(place, rules.DIRECT_FIXED))
+            self.assertIsNone(self.move(place, rules.DIRECT_OTHER))
+
+    def test_provisional_date_never_ships(self):
+        for day in (date(2026, 12, 1), self.TODAY):
+            state = rules.direct_state([line(ship=day, tanto=False)])
+            self.assertEqual(rules.direct_move(rules.PLACE_THANKS, state, self.TODAY), rules.MOVE_MAKER)
+            self.assertIsNone(rules.direct_move(rules.PLACE_WAIT, state, self.TODAY))
+            self.assertIsNone(rules.direct_move(rules.PLACE_MAKER, state, self.TODAY))
+
+
+class DirectHelperTest(unittest.TestCase):
+    def test_remove_waiting_word_keeps_supplier(self):
+        self.assertEqual(rules.remove_waiting("納期未回答　仕入先A 1234567 ■"), "仕入先A 1234567 ■")
+        self.assertEqual(rules.remove_waiting("ネコポス納期未回答　A　納期未回答　B"), "ネコポスA　B")
+        self.assertEqual(rules.remove_waiting("変えない"), "変えない")
+
+    def test_fill_ship_date_only_when_blank(self):
+        a, b = Slip("1", "1001", None), Slip("2", "1001", date(2026, 12, 1))
+        filled = rules.fill_ship_date([a, b], date(2026, 12, 20))
+        self.assertEqual([s.ship_date for s in filled], [date(2026, 12, 20), date(2026, 12, 1)])
+
+    def test_foreign_numbers(self):
+        slips = [Slip("1111 2222", "1001", None)]
+        self.assertEqual(rules.foreign_numbers(["", "11112222"], slips), [])
+        self.assertEqual(rules.foreign_numbers(["11112222", "9999"], slips), ["9999"])
+        self.assertEqual(rules.foreign_numbers(["9999"], []), ["9999"])
 
 
 if __name__ == "__main__":
