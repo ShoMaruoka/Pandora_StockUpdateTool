@@ -165,6 +165,18 @@ def info_shipping_date(rms_shipping_date: str | None, kikan_ship) -> str | None:
     return day.isoformat() if day else None
 
 
+def late_shipping_date(rms_shipping_date: str | None, kikan_ship, today: date, *, moving: bool) -> str | None:
+    """在庫品の発送日を後から入れる（No.70）。RMS が空のときだけ、基幹の最初の出荷日を返す。
+
+    moving は、送り状なしで【未】へ移すとき（出荷日が今日）。移さないときは明日以降の出荷日だけを入れる。
+    """
+    day = info_shipping_date(rms_shipping_date, kikan_ship)
+    if day is None:
+        return None
+    limit = today.isoformat()
+    return day if day > limit or (moving and day == limit) else None
+
+
 # ---- ④ サンクス【未】の振り分け・① 運送便番号反映（楽天） ----
 
 def ship_done(slips: list[Slip], *, multi_warehouse: bool) -> bool:

@@ -58,6 +58,7 @@ from rakuten_rules import (  # noqa: E402
     foreign_numbers,
     info_shipping_date,
     is_info_target,
+    late_shipping_date,
     ship_dates,
     memo_holds,
     order_dates_ok,
@@ -276,7 +277,7 @@ def plan_rakuten(store, orders_by_step: dict, kikan, records: Records, result: S
                     continue
                 if not records.has(K_MEMO, number, stage) and memo != order.memo and not _starts_with(order.memo, info["memo"]):
                     plan.memo = memo
-                if not records.has(K_SHIPDATE, number, stage) and order.packages and order.packages[0].shippings:
+                if not records.has(K_SHIPDATE, number, stage) and _can_date(order, records):
                     plan.ship_date = info_shipping_date(order.shipping_date, info["ship"])
                 # サンクス【未】にするのは 300 の「■」の注文だけ。100 はメモ（と発送日）だけ（2026-12-15 丸岡さん）
                 if order.progress == PROGRESS_WAIT_SHIP:
@@ -286,12 +287,12 @@ def plan_rakuten(store, orders_by_step: dict, kikan, records: Records, result: S
                 continue
 
             if step in ("thanks", "direct"):
-                # 「サンクス【未】」は、直送だけなら ⑤、それ以外は ④ で扱う
+                # 「サンクス【未】」「発送待ち」は、直送だけなら ⑤、それ以外は ④ で扱う
                 state = kikan.direct(cno) if check is None else None
                 is_direct = state is not None and state.kind != DIRECT_OTHER
                 other = "direct" if step == "thanks" else "thanks"
                 if is_direct != (step == "direct"):
-                    if other in orders_by_step and order.substatus_id == store.substatus_thanks:
+                    if other in orders_by_step and order.substatus_id in (store.substatus_thanks, store.substatus_wait):
                         plans.pop()  # もう一方の処理で扱う
                     else:
                         plan.skip = "メーカー直送だけの注文（⑤ で扱う）" if is_direct else "メーカー直送だけではない"
@@ -301,6 +302,12 @@ def plan_rakuten(store, orders_by_step: dict, kikan, records: Records, result: S
                     continue
                 if _is_old(order.order_date, today):
                     plan.skip = "受注から 30 日を過ぎた（直送ではない）"
+                    continue
+                if order.substatus_id == store.substatus_wait:
+                    # 在庫品の「発送待ち」は動かさない。空の発送日だけを入れる（No.70）
+                    plan.ship_date = _late_date(order, kikan, cno, records, today) if check is None else None
+                    if plan.ship_date is None:
+                        plan.skip = "発送日は入れない（発送待ちのまま）"
                     continue
 
             slips = kikan.slips(cno) if check is None else []
@@ -317,9 +324,13 @@ def plan_rakuten(store, orders_by_step: dict, kikan, records: Records, result: S
                 if d.substatus == SUB_DONE and memo_holds(order.memo):
                     d.substatus = SUB_TODO
                 if d.substatus is None:
-                    plan.skip = "出荷日が今日ではない（サンクス【未】のまま）"
+                    plan.ship_date = _late_date(order, kikan, cno, records, today) if check is None else None
+                    if plan.ship_date is None:
+                        plan.skip = "出荷日が今日ではない（サンクス【未】のまま）"
                     continue
                 plan.slips = d.send
+                if not d.send and not records.slips(number) and check is None:  # 送り状には発送日も付くので、送る回・送った後は入れない
+                    plan.ship_date = _late_date(order, kikan, cno, records, today, moving=True)
                 plan.substatus = sub_id[d.substatus]
                 if d.substatus == SUB_TODO and shipped_today:
                     result.todo.append({"注文番号": number, "客先注文番号": cno,
@@ -379,6 +390,22 @@ def _is_old(order_date: date | None, today: date) -> bool:
     return bool(order_date) and order_date < today - LOOKBACK
 
 
+def _can_date(order, records: Records) -> bool:
+    """発送日だけを入れられるか。発送明細が無ければ足すので、送付先が要る。
+    足すのは 1 回だけ（RMS の反映が遅れたときに、次の回で重ねて足さない）。"""
+    if not order.packages or not order.packages[0].basket_id:
+        return False
+    return bool(order.packages[0].shippings) or not records.has(K_SHIPDATE, order.number)
+
+
+def _late_date(order, kikan, customer_no: str, records: Records, today: date, *, moving: bool = False) -> str | None:
+    """④ 在庫品に後から入れる発送日（No.70）。1 つの注文に 1 回だけ（人が消したものを入れ直さない）。"""
+    if order.shipping_date.strip() or records.has(K_SHIPDATE, order.number) or not _can_date(order, records):
+        return None
+    info = kikan.info(customer_no)
+    return late_shipping_date(order.shipping_date, info["ship"], today, moving=moving) if info else None
+
+
 def _plan_direct(plan: Plan, store, order, state, kikan, records: Records, result: StoreResult, today: date) -> None:
     """⑤ メーカー直送の振り分け（仕様「楽天の規則」の表）。"""
     place = {store.substatus_thanks: PLACE_THANKS, store.substatus_maker: PLACE_MAKER,
@@ -387,11 +414,11 @@ def _plan_direct(plan: Plan, store, order, state, kikan, records: Records, resul
     if move is None:
         plan.skip = "動かさない（納期が未回答・出荷日が先・出荷日なし）"
         return
-    has_detail = bool(order.packages and order.packages[0].shippings)
+    can_date = _can_date(order, records)
     ship_date = state.ship_date.isoformat() if state.ship_date else None
 
     if move == MOVE_DATE:
-        if has_detail and not order.shipping_date.strip():
+        if can_date and not order.shipping_date.strip():
             plan.ship_date = ship_date
         else:
             plan.skip = "出荷日は入っている（サンクス【未】のまま）"
@@ -406,7 +433,7 @@ def _plan_direct(plan: Plan, store, order, state, kikan, records: Records, resul
             plan.substatus = store.substatus_maker
             return
         plan.substatus = store.substatus_thanks
-        if has_detail and order.shipping_date.strip()[:10] != ship_date:
+        if can_date and order.shipping_date.strip()[:10] != ship_date:
             plan.ship_date = ship_date
         memo = remove_waiting(order.memo)
         if memo != order.memo:
@@ -699,7 +726,8 @@ def execute_rakuten(plans: list[Plan], rms, records: Records, result: StoreResul
                 done.append("メモ")
             if plan.ship_date:
                 package = plan.order.packages[0]
-                s = package.shippings[0]
+                # 発送明細が無ければ、送り状番号なしで 1 件足す（No.70）
+                s = package.shippings[0] if package.shippings else Shipping(None, "", "", "")
                 rms.update_shipping(number, package.basket_id,
                                     [Shipping(s.detail_id, s.number, s.company, plan.ship_date)])
                 records.add(K_SHIPDATE, number, cno, tracking=stage, now=now)
@@ -831,12 +859,12 @@ def run_rakuten(store, rms, kikan, records: Records, *, now: datetime, steps, or
                        audit_path=audit_path.with_name(audit_path.name.replace("audit_", "audit_memo_")))
         searches = {
             "info": [([PROGRESS_WAIT_CONFIRM], [NO_SUBSTATUS]), ([PROGRESS_WAIT_SHIP], [NO_SUBSTATUS])],
-            "thanks": [([PROGRESS_WAIT_SHIP], [store.substatus_thanks])],
+            "thanks": [([PROGRESS_WAIT_SHIP], [sub]) for sub in (store.substatus_thanks, store.substatus_wait)],
             "direct": [([PROGRESS_WAIT_SHIP], [sub]) for sub in
                        (store.substatus_thanks, store.substatus_maker, store.substatus_wait)],
             "ship": [([PROGRESS_WAIT_SHIP], [store.substatus_ship_todo])],
         }
-        found: dict[tuple, list[str]] = {}  # 同じ検索は 1 回だけ（サンクス【未】は ④ と ⑤ で使う）
+        found: dict[tuple, list[str]] = {}  # 同じ検索は 1 回だけ（サンクス【未】・発送待ちは ④ と ⑤ で使う）
         numbers_by_step = {}
         for step in STEPS:
             if step not in steps:

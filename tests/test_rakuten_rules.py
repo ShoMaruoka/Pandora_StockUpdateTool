@@ -356,5 +356,20 @@ class DirectHelperTest(unittest.TestCase):
         self.assertEqual(rules.foreign_numbers(["9999"], []), ["9999"])
 
 
+class LateShippingDateTest(unittest.TestCase):
+    def test_table(self):
+        today = date(2026, 12, 25)
+        for rms, ship, moving, expected in (
+            ("", "2026-12-26 00:00:00.000　", False, "2026-12-26"),
+            ("", "2026-12-26", True, "2026-12-26"),
+            ("", "2026-12-25", False, None),
+            ("", "2026-12-25", True, "2026-12-25"),
+            ("", "2026-12-24", True, None),
+            ("", "", True, None),
+            ("2026-12-27", "2026-12-26", True, None),
+        ):
+            self.assertEqual(rules.late_shipping_date(rms, ship, today, moving=moving), expected, (rms, ship, moving))
+
+
 if __name__ == "__main__":
     unittest.main()

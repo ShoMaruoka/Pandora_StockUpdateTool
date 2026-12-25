@@ -1,6 +1,7 @@
 """楽天・Yahoo 注文更新の本体。RMS・Yahoo・基幹・Chatwork には接続しない。"""
 from __future__ import annotations
 
+import csv
 import sys
 import tempfile
 import unittest
@@ -241,14 +242,13 @@ class RakutenRunTest(Base):
         self.assertEqual(result.changed[0]["理由"], "送った後に送り状が変わった")
         self.assertEqual(self.run_rakuten(rms, kikan, steps=["ship"]).changed, [])
 
-    def test_thanks_not_shipping_today_does_nothing(self):
-        """出荷日が今日でない注文はサンクス【未】のまま（2026-12-15 丸岡さん。0226527501 の件）。"""
+    def test_thanks_not_shipping_today_stays(self):
+        """出荷日が今日でない注文はサンクス【未】のまま（2026-12-15 丸岡さん。0226527501 の件）。空の発送日だけ入れる（No.70）。"""
         o = rorder("0000000004", sub=PANDORA.substatus_thanks)
         rms = FakeRms({(300, PANDORA.substatus_thanks): [o.number]}, [o])
         kikan = FakeKikan(info={"0000000004": {"ship": "2026-12-16 00:00:00.000　", "memo": ""}})
         result = self.run_rakuten(rms, kikan, steps=["thanks"])
-        self.assertEqual(rms.calls, [])
-        self.assertEqual(result.updated, [])
+        self.assertEqual(rms.calls, [("shipping", o.number, 555, [Shipping(1000, "", "1000", "2026-12-16")])])
         self.assertEqual(result.todo, [])
 
     def test_thanks_shipping_today_without_tracking_goes_todo(self):
@@ -256,7 +256,8 @@ class RakutenRunTest(Base):
         rms = FakeRms({(300, PANDORA.substatus_thanks): [o.number]}, [o])
         kikan = FakeKikan(info={"0000000004": {"ship": "2026-12-15 00:00:00.000　", "memo": ""}})
         self.run_rakuten(rms, kikan, steps=["thanks"])
-        self.assertEqual(rms.calls, [("substatus", o.number, PANDORA.substatus_ship_todo)])
+        self.assertEqual(rms.calls, [("shipping", o.number, 555, [Shipping(1000, "", "1000", "2026-12-15")]),
+                                     ("substatus", o.number, PANDORA.substatus_ship_todo)])
 
     def test_number_already_in_rms_not_sent(self):
         o = rorder("0000000005", sub=PANDORA.substatus_ship_todo, numbers=("111122223333",))
@@ -444,6 +445,98 @@ class DirectRunTest(Base):
         kikan = FakeKikan(direct={"0000000009": fixed(TODAY)}, slips={"0000000009": [Slip("1", "1001", TODAY)]})
         self.run_rakuten(rms, kikan, steps=("thanks",))
         self.assertEqual(rms.calls, [])
+
+
+class LateShipDateTest(Base):
+    """発送日を後からでも入れる（No.70）。発送明細の無い注文と、後から出荷日が決まった在庫品。"""
+    NO = "210619-20261215-0000000009"
+    NEW = Shipping(None, "", "", "2026-12-16")  # 発送明細 ID なし = 足す
+
+    def one(self, sub, ship, *, steps=up.STEPS, state=None, slips=(), run=1, dates=(TODAY,), dry_run=False, **order):
+        order.setdefault("numbers", ())  # 発送明細なし
+        o = rorder("0000000009", sub=sub, **order)
+        self.rms = FakeRms({(300, -1 if sub is None else sub): [o.number], (100, -1): []}, [o])
+        kikan = FakeKikan(info={"0000000009": {"ship": ship, "memo": "横浜 1234567"}}, slips={"0000000009": list(slips)},
+                          direct={"0000000009": state} if state else {}, dates={"0000000009": list(dates)})
+        for _ in range(run):
+            self.result = self.run_rakuten(self.rms, kikan, steps=steps, dry_run=dry_run)
+        self.assertEqual(self.result.stopped, "")
+        return self.rms.calls
+
+    def test_info_adds_a_detail(self):
+        calls = self.one(None, "2026-12-16 00:00:00.000　", memo="■")
+        self.assertEqual(calls[1], ("shipping", self.NO, 555, [self.NEW]))
+        self.assertEqual([c[0] for c in calls], ["memo", "shipping", "substatus"])
+
+    def test_no_basket_skips_the_date_only(self):
+        o = Order(self.NO, 300, None, TODAY, "■", "", ())
+        rms = FakeRms({(300, -1): [o.number]}, [o])
+        self.run_rakuten(rms, FakeKikan(info={"0000000009": {"ship": "2026-12-16", "memo": "横浜"}}))
+        self.assertEqual([c[0] for c in rms.calls], ["memo", "substatus"])
+
+    def test_direct_adds_a_detail_once(self):
+        calls = self.one(PANDORA.substatus_thanks, "", state=fixed(TOMORROW), run=3)
+        self.assertEqual(calls, [("shipping", self.NO, 555, [self.NEW])])  # 反映が遅れても重ねて足さない
+        (self.dir / "sent.csv").unlink()
+        calls = self.one(PANDORA.substatus_maker, "", state=fixed(TOMORROW))
+        self.assertEqual(calls, [("shipping", self.NO, 555, [self.NEW]), ("substatus", self.NO, PANDORA.substatus_thanks)])
+
+    def test_stock_future_date_is_filled_once(self):
+        for sub in (PANDORA.substatus_thanks, PANDORA.substatus_wait):
+            (self.dir / "sent.csv").unlink(missing_ok=True)
+            self.assertEqual(self.one(sub, "2026-12-16 00:00:00.000　", run=3), [("shipping", self.NO, 555, [self.NEW])])
+            self.assertEqual(self.result.updated, [])
+        (self.dir / "sent.csv").unlink()
+        calls = self.one(PANDORA.substatus_thanks, "2026-12-16", numbers=("",))
+        self.assertEqual(calls, [("shipping", self.NO, 555, [Shipping(1000, "", "1000", "2026-12-16")])])
+
+    def test_stock_not_filled(self):
+        for sub in (PANDORA.substatus_thanks, PANDORA.substatus_wait):
+            for ship in ("", "2026-12-14 00:00:00.000　"):
+                self.assertEqual(self.one(sub, ship), [], (sub, ship))
+            self.assertEqual(self.one(sub, "2026-12-17", numbers=("",), ship_date="2026-12-16"), [])  # 上書きしない
+            self.assertEqual(self.one(sub, "2026-12-16", dates=(date(2025, 1, 1),)), [])  # 古い受注が混ざる
+            self.assertEqual(self.one(sub, "2026-12-16", dates=()), [])  # 基幹に受注が無い
+
+    def test_stock_in_wait_never_moves(self):
+        slips = [Slip("111122223333", "1001", TODAY)]
+        self.assertEqual(self.one(PANDORA.substatus_wait, "2026-12-15", slips=slips), [])
+        self.assertEqual(self.result.todo, [])
+
+    def test_stock_in_maker_is_left_alone(self):
+        self.assertEqual(self.one(PANDORA.substatus_maker, "2026-12-16"), [])
+
+    def test_ship_day_without_slips_fills_then_moves(self):
+        calls = self.one(PANDORA.substatus_thanks, "2026-12-15 00:00:00.000　")
+        self.assertEqual(calls, [("shipping", self.NO, 555, [Shipping(None, "", "", "2026-12-15")]),
+                                 ("substatus", self.NO, PANDORA.substatus_ship_todo)])
+
+    def test_ship_day_with_slips_sends_one_detail(self):
+        calls = self.one(PANDORA.substatus_thanks, "2026-12-15", slips=[Slip("111122223333", "1001", TODAY)])
+        self.assertEqual(calls, [("shipping", self.NO, 555, [Shipping(None, "111122223333", "1001", "2026-12-15")]),
+                                 ("substatus", self.NO, PANDORA.substatus_ship_done)])
+
+    def test_sent_slip_is_not_followed_by_another_detail(self):
+        # 送り状は送れたがサブステータスで失敗し、RMS の反映も遅れているとき
+        self.records().add(up.K_SLIP, self.NO, "0000000009", tracking="111122223333", now=NOW)
+        calls = self.one(PANDORA.substatus_thanks, "2026-12-15", slips=[Slip("111122223333", "1001", TODAY)])
+        self.assertEqual(calls, [("substatus", self.NO, PANDORA.substatus_ship_done)])
+
+    def test_slip_goes_into_the_added_detail(self):
+        calls = self.one(PANDORA.substatus_ship_todo, "2026-12-15", numbers=("",), ship_date="2026-12-15",
+                         slips=[Slip("111122223333", "1001", TODAY)])
+        self.assertEqual(calls[0], ("shipping", self.NO, 555, [Shipping(1000, "111122223333", "1001", "2026-12-15")]))
+
+    def test_only_and_dry_run(self):
+        self.assertEqual(self.one(PANDORA.substatus_wait, "2026-12-16", steps=("direct",)), [])
+        self.assertEqual(self.one(PANDORA.substatus_wait, "2026-12-16", dry_run=True), [])
+        self.assertFalse((self.dir / "sent.csv").exists())
+        self.assertIn("2026-12-16", self.result.updated[0]["内容"])
+
+    def test_direct_in_wait_is_not_listed_twice(self):
+        self.one(PANDORA.substatus_wait, "", state=fixed(TOMORROW))
+        with (self.dir / "audit.csv").open(encoding="utf-8-sig", newline="") as f:
+            self.assertEqual([r["処理"] for r in csv.DictReader(f)], ["direct"])
 
 
 class FakeYahoo:
