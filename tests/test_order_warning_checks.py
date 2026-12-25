@@ -133,13 +133,13 @@ class ResolvedTest(unittest.TestCase):
         self.assertIsNone(self.reason(open_row("受注未作成"), orders=[100], tw230=[("503-1111111-2222222", 1, 0)]))
 
     def test_deleted_order_applies_to_every_category(self) -> None:
-        for category in ("引当", "入荷予定", "ネコポス倉庫", "受注未作成", "廃盤", "送付先文字数超過", "依頼主追記なし", "出荷単位数"):
+        for category in ("引当", "入荷予定", "ネコポス倉庫", "受注未作成", "廃盤", "住所1文字数超過", "送付先文字数超過", "依頼主追記なし", "出荷単位数"):
             self.assertEqual(self.reason(open_row(category), deleted=[100]), "受注が削除されました", category)
         self.assertIsNone(self.reason(open_row("廃盤"), orders=[100], deleted=[100]))  # 受注があれば削除と見ない
         self.assertIsNone(self.reason(open_row("引当")))  # 削除の記録が無い
 
     def test_other_categories_are_left_to_people(self) -> None:
-        for category in ("廃盤", "送付先文字数超過", "依頼主追記なし", "出荷単位数", "一覧保存"):
+        for category in ("廃盤", "住所1文字数超過", "送付先文字数超過", "依頼主追記なし", "出荷単位数", "一覧保存"):
             self.assertIsNone(self.reason(open_row(category), orders=[100], lines=[(100, 1, 0)]), category)
 
 

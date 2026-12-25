@@ -685,6 +685,13 @@ class SpReportTest(unittest.TestCase):
         self.assertEqual(report.warnings[2]["注文番号"], "210619-20261204-0901123786")
         self.assertEqual(report.warnings[0]["WebCD"], "268947")
 
+    def test_reads_the_address_split_warning(self) -> None:
+        # 住所1 が 25 文字を超えて自動で区切った注文（No.69）。SO9610 が出す行をそのまま警告として拾う
+        text = "住所1が25文字を超えるため（40文字）、26文字目以降を住所2へ移しました。区切りの位置を確認してください。"
+        report = parse_sp_results(f"      住所1文字数超過,200885900,210619-20261204-0000000001,,,{text}\n")
+        self.assertEqual(report.warnings, [{"区分": "住所1文字数超過", "受注番号": "200885900", "注文番号": "210619-20261204-0000000001",
+                                            "明細番号": "", "WebCD": "", "内容": text}])
+
     def test_report_message_and_csv(self) -> None:
         result = RunResult(csv_path=Path("SalesOrderLine-20261204150825.csv"), sp_report=parse_sp_results(CONSOLE_SAMPLE))
         notice = build_import_report(result)
